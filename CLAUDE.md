@@ -85,6 +85,14 @@ When implementing resources that need external libraries:
 - **Type:** Main table + `judgments_fragments` for paragraph-level search (populated by Phase 2)
 - **Schema:** see `zeeker.toml` `[resource.judgments.columns]` and `[resource.judgments_fragments.columns]`
 
+### `citation_principles` Resource
+- **Description:** What each cited case is cited for: one row per citing judgment, cited Singapore case and legal principle
+- **File:** `resources/citation_principles.py` is a stub. Rows are written by Phase 4 in `resources/judgments.py`, using `legalcite.py` (import) and `principles.py` (extraction)
+- **Facets:** source, precedential_weight, cited_court_level, cited_link_tier
+- **FTS:** cited_case, key_principle, issue, issue_group
+- **Type:** Flat table keyed to `judgments` by `judgment_id` (citing) and `cited_judgment_id` (cited, when linked)
+- **Schema:** see `zeeker.toml` `[resource.citation_principles.columns]`
+
 ## Project-Specific Notes
 
 ### Data Source
@@ -121,6 +129,12 @@ When implementing resources that need external libraries:
   `zeeker build judgments` drains all three backlogs on a single pass.
   Skips gracefully when `LLM_BASE_URL` is unset (local-first — no cloud
   dependency required). Default cap is 50 docs per build; see "Phase 3
+  implementation notes" below.
+- **Phase 4 (DONE):** Citation principles — fills `citation_principles`.
+  4a imports the SG-LegalCite benchmark once, on request
+  (`JUDGMENTS_LEGALCITE_IMPORT=1`); 4b extracts the same fields with the
+  LLM for judgments the benchmark does not cover, a few per build. Runs in
+  the same `fetch_data()` invocation, after Phase 3. See "Phase 4
   implementation notes" below.
 - **Deployment (deferred):** No S3 workflow wired up yet. The
   auto-generated `.github/workflows/deploy.yml` is inert until secrets are
@@ -334,6 +348,76 @@ failure tracking, disk cache for crash recovery. The deltas worth knowing:
    means a flaky Phase 2 source doesn't break summarisation and vice
    versa.
 
+### Phase 4 implementation notes
+
+**What the table is.** SG-LegalCite (Lee, Feng, Du, Lee and Sun,
+AACL-IJCNLP 2026; CC BY 4.0) pairs each Singapore case a Supreme Court
+judgment cites with the principle it is cited for, the issue and the issue
+group: 100,890 pairs from 8,523 judgments, 2000 to 2025. Its `URL` column
+is the eLitigation URL that `judgments.id` is hashed from, so it joins to
+`judgments` exactly. It is a frozen research snapshot with no update plan,
+which is why there are two writers.
+
+**4a, the import (`legalcite.py`, `_run_phase4_import`).**
+- One-off. Runs only when the build is started with
+  `JUDGMENTS_LEGALCITE_IMPORT=1`; a normal build never touches it.
+- Source is `JUDGMENTS_LEGALCITE_CSV`, a local path or URL. The default is
+  the dataset's own 764 MB CSV on Hugging Face, downloaded once into
+  `.cache/legalcite/` and reused on a re-run.
+- The CSV is streamed record by record; peak memory is about 100 MB.
+- **The `Paragraph` column is never imported.** It is the citing paragraph
+  plus five paragraphs either side, i.e. judgment text, which this
+  catalogue does not distribute. Do not add it back.
+- The dataset's README loads the file as latin-1. `legalcite.fix_text`
+  repairs each cell whether the bytes were UTF-8 or Windows-1252.
+- Each `Cited Case` string ("Re Suria Shaik Aziz [2023] 5 SLR 1272") goes
+  through `citation_rules.detect` and `citation_linker.link_mention`.
+  `cited_link_tier` records how it fared; only linked tiers fill
+  `cited_judgment_id`. Tie-breaking from the citing passage is not
+  available here (there is no passage), so more report citations stay
+  `tied` than in Phase 4b.
+- Ids are deterministic and inserts are `INSERT OR IGNORE`: a second run,
+  or a run resumed after a crash, adds only what is missing.
+- A failure is reported (`import_failed`, `sg-legalcite import FAILED` in
+  the notes) rather than raised, so the build still returns the judgments
+  Phase 1 discovered.
+
+**4b, extraction (`principles.py`, `_run_phase4_extract`).**
+- Scope: `has_content = 1`, court in `JUDGMENTS_PRINCIPLES_COURTS`
+  (Supreme Court), `decision_date >= JUDGMENTS_PRINCIPLES_SINCE`
+  (default `2026-01-01`), not already covered by an imported row, and
+  `principles_extracted_at IS NULL`. Newest first.
+- Detection and linking are rule-based (`citation_rules`,
+  `citation_linker`); only Singapore citations (`sg_neutral`, `sg_report`)
+  count, as in the benchmark.
+- One LLM call per (citing fragment, cited case), with the fragment, its
+  footnotes and `JUDGMENTS_PRINCIPLES_CONTEXT` fragments either side, capped
+  at `JUDGMENTS_PRINCIPLES_MAX_CITATIONS` per judgment (distinct cases are
+  kept before repeats). One more call per judgment for the facts extract,
+  fed from the Phase 3 summary's Facts section when there is one.
+- The prompt is this project's own: zero-shot, JSON out. It is **not**
+  SG-LegalCite's 15-shot prompt, and the output has not been validated.
+  Rows carry `source = 'zeeker-llm'` and `model`; do not mix them with
+  benchmark rows when evaluating a retriever.
+- `precedential_weight` on these rows is a hierarchy rule in
+  `principles.precedential_weight`. The benchmark's rule is not in its
+  published code, so the two sources may label the same pair differently.
+- A judgment's rows and its `principles_extracted_at` mark are written in
+  one transaction. A reply that cannot be parsed skips that pair; an LLM
+  call that raises leaves the whole judgment for a later build and counts
+  against it in `checkpoint_judgments_principles.json`
+  (`JUDGMENTS_PRINCIPLES_MAX_RETRIES`, then quarantined for
+  `JUDGMENTS_PRINCIPLES_RETRY_AFTER`). Three failed judgments in a row end
+  the phase for that build.
+- To redo a judgment: delete its `zeeker-llm` rows and set
+  `principles_extracted_at` to NULL.
+
+**Import path gotcha.** `citation_linker.py` imports `citation_rules` as
+`resources.citation_rules` when the project root is on `sys.path` (tests,
+scripts) and by bare name inside a build, where zeeker puts `resources/`
+itself on the path. Tests that patch `summarization` for Phase 4 must
+patch `judgments.summarization`, the module object `judgments` holds.
+
 ### Environment variables
 Phase 1 + 2 need **none** for correctness — both are public-HTML crawls
 reusing the same `httpx.Client`. Phase 3 needs `LLM_BASE_URL` to do
@@ -376,6 +460,17 @@ vars (handy for smoke tests — no code edits required):
 | `JUDGMENTS_SUMMARY_SEED` | `42` | Phase 3: fixed random seed. Re-run the same doc → identical output (for debugging). |
 | `JUDGMENTS_SUMMARY_REPEAT_PENALTY` | `1.2` | Phase 3: Ollama-specific repetition suppression (via `extra_body`). |
 | `JUDGMENTS_SUMMARY_TOP_K` | `20` | Phase 3: Ollama-specific token restriction (via `extra_body`). |
+| `JUDGMENTS_LEGALCITE_IMPORT` | `0` | Phase 4a: set to `1` for the one build that imports SG-LegalCite. |
+| `JUDGMENTS_LEGALCITE_CSV` | the dataset's CSV on Hugging Face | Phase 4a: local path or URL of `COMBINED_ALL_CASES_FINAL_V2.csv`. |
+| `JUDGMENTS_LEGALCITE_MAX_ROWS` | `0` | Phase 4a: stop after N records (`0` = all). For smoke tests. |
+| `JUDGMENTS_PRINCIPLES_ENABLED` | `1` | Phase 4b: set to `0` to skip extraction. Skips anyway when `LLM_BASE_URL` is unset. |
+| `JUDGMENTS_PRINCIPLES_MAX_PER_RUN` | `5` | Phase 4b: judgments per build. Each costs up to `MAX_CITATIONS` + 1 LLM calls. |
+| `JUDGMENTS_PRINCIPLES_SINCE` | `2026-01-01` | Phase 4b: earliest decision date in scope. Empty = also fill gaps inside 2000 to 2025. |
+| `JUDGMENTS_PRINCIPLES_COURTS` | `SGCA,SGCAI,SGHCA,SGHC,SGHCF,SGHCR` | Phase 4b: citing courts in scope. |
+| `JUDGMENTS_PRINCIPLES_MAX_CITATIONS` | `40` | Phase 4b: cap on (citing fragment, cited case) pairs per judgment. |
+| `JUDGMENTS_PRINCIPLES_CONTEXT` | `2` | Phase 4b: fragments of context either side of the citing fragment. |
+| `JUDGMENTS_PRINCIPLES_MAX_RETRIES` | `3` | Phase 4b: failed builds before a judgment is quarantined. |
+| `JUDGMENTS_PRINCIPLES_RETRY_AFTER` | `604800` | Phase 4b: quarantine TTL in seconds (1 week). |
 
 ### Operational notes
 - **Phase 1 checkpointing:** state lives in
