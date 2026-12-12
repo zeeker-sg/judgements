@@ -21,8 +21,13 @@ through ``iter_rows`` and writes the rows. Three choices are made here:
   mojibake that results when the bytes were UTF-8 or Windows-1252.
 
 Every imported field except the URL and the citations is LLM output
-(DeepSeek-V3, 15-shot) that three legal experts spot-checked; it is a
-research aid, not part of any judgment.
+(DeepSeek-V3, 15-shot); it is a research aid, not part of any judgment.
+The paper's own validation was partial: three legal experts rated 131
+pairs from 15 judgments on a 5-point scale, averaging 3.22 for the
+principle, 3.93 for the issue and 4.28 for the issue group, with moderate
+agreement between raters (ICC 0.54). It reports no error or hallucination
+analysis and no miss rate for its citation detector, which also accepts
+common foreign citation patterns, so some rows cite foreign cases.
 """
 
 from __future__ import annotations

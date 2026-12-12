@@ -358,6 +358,17 @@ is the eLitigation URL that `judgments.id` is hashed from, so it joins to
 `judgments` exactly. It is a frozen research snapshot with no update plan,
 which is why there are two writers.
 
+**How far to trust the benchmark rows.** The paper (arXiv 2605.21057,
+section 6) lists as a limitation that the summaries and principles are LLM
+output with only partial expert validation. Three experts rated 131 pairs
+from 15 judgments on a 5-point scale: 3.22 for the key principle, 3.93 for
+the issue, 4.28 for the issue group, ICC(2,k) 0.54. There is no error or
+hallucination analysis and no miss rate for citation detection, which
+works from italicised HTML checked against Singapore and common foreign
+citation patterns, so some rows cite foreign cases. The paper does not say
+how `Court Level` or `Precedential Weight` were assigned. The table
+description in `zeeker.toml` carries the scores; keep them there.
+
 **4a, the import (`legalcite.py`, `_run_phase4_import`).**
 - One-off. Runs only when the build is started with
   `JUDGMENTS_LEGALCITE_IMPORT=1`; a normal build never touches it.
