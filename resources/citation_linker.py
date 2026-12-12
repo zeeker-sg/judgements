@@ -40,9 +40,15 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
-from resources.citation_rules import CITATION_RE, Mention, _citation_kind, _normalise_citation
+try:
+    from resources.citation_rules import CITATION_RE, Mention, _citation_kind, _normalise_citation
+except ModuleNotFoundError:
+    # zeeker build puts resources/ itself on sys.path, not the project root,
+    # so inside a build the sibling module is importable only by its bare name.
+    from citation_rules import CITATION_RE, Mention, _citation_kind, _normalise_citation
 
 LINKER_VERSION = "link-1"
 
@@ -130,8 +136,12 @@ _FILLER = {
 _V_RE = re.compile(r"\s+v\.?\s+", re.IGNORECASE)
 
 
+@lru_cache(maxsize=65536)
 def name_tokens(name: str) -> frozenset:
     """Distinctive lower-case words of a case name, or one side of it.
+
+    Cached: linking the SG-LegalCite import scores each cited name against
+    every catalog name of two years, and the same names recur throughout.
 
     "PP" becomes "public prosecutor"; dotted abbreviations close up
     ("S.R.L." → "srl", "Pte. Ltd." → "pte ltd"); possessives and
@@ -146,6 +156,7 @@ def name_tokens(name: str) -> frozenset:
     return frozenset(w for w in n.split() if len(w) > 1 and w not in _FILLER)
 
 
+@lru_cache(maxsize=65536)
 def name_sides(name: str) -> Tuple[frozenset, ...]:
     """Tokens of each party side: two for "A v B", one for "Re A" or a ship."""
     return tuple(name_tokens(part) for part in _V_RE.split(name, maxsplit=1))

@@ -9,7 +9,7 @@ Scope:    ~10,588 judgments across SGCA, SGHC, SGHCA, SGHCF, SGHCR, SGDC,
 Cadence:  Tier 4 one-shot batch for initial backfill; transitions to Tier 1
           daily incremental once the archive is fully discovered.
 
-Three-phase pipeline runs in one fetch_data invocation per build
+Four-phase pipeline runs in one fetch_data invocation per build
 (fetch_data runs exactly once — zeeker >= 0.9.0 single-fetch lifecycle):
 
 Phase 1 (discovery): scrape listing pages, persist catalog metadata
@@ -24,6 +24,14 @@ Phase 2 (enrichment): for each existing row with ``content_text IS NULL``,
   has_content, has_court_summary, fragment_count, extracted_at. Fragment
   rows are inserted in the same transaction; the disk caches survive any
   crash mid-run (atomic writes).
+
+Phase 3 (summaries): AI research summary per enriched judgment
+  (resources/summarization.py).
+
+Phase 4 (citation principles): fills ``citation_principles`` with what each
+  cited case is cited for. 4a imports the SG-LegalCite benchmark (2000 to
+  2025, CC BY 4.0) once, on request; 4b extracts the same fields with an
+  LLM for judgments the benchmark does not cover. See "PHASE 4" below.
 
 Crawl strategy (shared)
 -----------------------
@@ -72,9 +80,12 @@ import click
 import extraction
 import extraction_cache
 import httpx
+import legalcite
+import principles
 import summarization
 import summary_cache
 from bs4 import BeautifulSoup
+from citation_linker import Catalog
 from extraction import ExtractionError
 from sqlite_utils.db import Table
 from tenacity import (
@@ -144,6 +155,44 @@ SUMMARY_MAX_RETRIES = int(os.environ.get("JUDGMENTS_SUMMARY_MAX_RETRIES", "3"))
 SUMMARY_HARD_FAIL_LIMIT = int(os.environ.get("JUDGMENTS_SUMMARY_HARD_FAIL_LIMIT", "6"))
 SUMMARY_RETRY_AFTER_HARD = int(os.environ.get("JUDGMENTS_SUMMARY_RETRY_AFTER_HARD", "604800"))
 SUMMARY_MAX_INPUT_CHARS = int(os.environ.get("JUDGMENTS_SUMMARY_MAX_INPUT_CHARS", "32000"))
+
+# Phase 4 knobs — citation_principles (see "PHASE 4" below).
+# 4a, the SG-LegalCite import, is a one-off: it runs only in a build started
+# with JUDGMENTS_LEGALCITE_IMPORT=1, and re-running it inserts nothing new.
+LEGALCITE_IMPORT = os.environ.get("JUDGMENTS_LEGALCITE_IMPORT", "0") == "1"
+# A local path or an http(s) URL. The default is the dataset's own file on
+# Hugging Face (764 MB), downloaded once into LEGALCITE_CACHE_DIR.
+LEGALCITE_CSV = os.environ.get("JUDGMENTS_LEGALCITE_CSV", "").strip() or legalcite.DATASET_URL
+LEGALCITE_MAX_ROWS = int(os.environ.get("JUDGMENTS_LEGALCITE_MAX_ROWS", "0"))  # 0 = all
+LEGALCITE_CACHE_DIR = Path(".cache/legalcite")
+LEGALCITE_BATCH_SIZE = 2000
+
+# 4b, extraction for judgments the snapshot does not cover, runs every build.
+PRINCIPLES_ENABLED = os.environ.get("JUDGMENTS_PRINCIPLES_ENABLED", "1") == "1"
+# Judgments per build. Each costs one LLM call per citing paragraph (capped
+# by PRINCIPLES_MAX_CITATIONS) plus one for the facts extract.
+PRINCIPLES_MAX_PER_RUN = int(os.environ.get("JUDGMENTS_PRINCIPLES_MAX_PER_RUN", "5"))
+# Only judgments decided on or after this date. SG-LegalCite covers 2000 to
+# 2025, so the default extends it forward; set to "" to also fill the
+# judgments inside that span which the snapshot left out.
+PRINCIPLES_SINCE = os.environ.get("JUDGMENTS_PRINCIPLES_SINCE", "2026-01-01").strip()
+# Supreme Court only, as in the benchmark, plus the Appellate Division.
+PRINCIPLES_COURTS = [
+    c.strip().upper()
+    for c in os.environ.get(
+        "JUDGMENTS_PRINCIPLES_COURTS", "SGCA,SGCAI,SGHCA,SGHC,SGHCF,SGHCR"
+    ).split(",")
+    if c.strip()
+]
+PRINCIPLES_MAX_CITATIONS = int(os.environ.get("JUDGMENTS_PRINCIPLES_MAX_CITATIONS", "40"))
+PRINCIPLES_CONTEXT = int(os.environ.get("JUDGMENTS_PRINCIPLES_CONTEXT", "2"))
+PRINCIPLES_MAX_RETRIES = int(os.environ.get("JUDGMENTS_PRINCIPLES_MAX_RETRIES", "3"))
+PRINCIPLES_RETRY_AFTER = int(os.environ.get("JUDGMENTS_PRINCIPLES_RETRY_AFTER", "604800"))
+# Stop the phase after this many judgments fail in a row: the endpoint is
+# down or the model is not returning usable replies, and the rest of the
+# batch would only fail the same way.
+PRINCIPLES_MAX_CONSECUTIVE_FAILURES = 3
+PRINCIPLES_CHECKPOINT_FILE = Path("checkpoint_judgments_principles.json")
 
 _PHASE3_PROGRESS_FILE = Path(__file__).parent.parent / "phase3_progress.jsonl"
 
@@ -1207,6 +1256,461 @@ def _run_phase3(existing_table: Optional[Table]) -> Dict[str, int]:
 
 
 # =============================================================================
+# PHASE 4 — CITATION PRINCIPLES
+# =============================================================================
+# ``citation_principles`` holds one row per (citing judgment, cited case,
+# principle): what an earlier case is cited for. Two writers fill it.
+#
+# 4a imports SG-LegalCite, a CC BY 4.0 benchmark covering Supreme Court
+#    judgments from 2000 to 2025 (resources/legalcite.py). It is a frozen
+#    snapshot, so the import is a one-off run on request.
+# 4b extracts the same fields for judgments the snapshot does not cover,
+#    using the citation detector and linker plus an LLM
+#    (resources/principles.py). It drains a backlog a few judgments per
+#    build, like Phase 3, and skips when no LLM is configured.
+#
+# Like the fragments table, this table is written here with raw inserts and
+# registered in zeeker.toml through a stub resource
+# (resources/citation_principles.py).
+
+PHASE4_ADDED_COLUMNS = {
+    "principles_extracted_at": str,
+}
+
+
+def _ensure_phase4_columns(table: Table) -> None:
+    existing = set(table.columns_dict)
+    for name, col_type in PHASE4_ADDED_COLUMNS.items():
+        if name not in existing:
+            table.add_column(name, col_type)
+
+
+def _ensure_principles_table(db) -> Table:
+    """Create ``citation_principles`` with an explicit schema if missing."""
+    name = principles.TABLE_NAME
+    if name not in db.table_names():
+        db[name].create(principles.PRINCIPLE_COLUMNS, pk="id")
+    for column in ("judgment_id", "cited_judgment_id", "source"):
+        db.execute(f"CREATE INDEX IF NOT EXISTS idx_{name}_{column} ON {name}({column})")
+    return db[name]
+
+
+def _insert_principles(db, rows: List[Dict[str, Any]]) -> int:
+    """INSERT OR IGNORE on the deterministic ids; returns rows actually added."""
+    if not rows:
+        return 0
+    table = _ensure_principles_table(db)
+    # Counted by rows, not conn.total_changes: once the table has an FTS
+    # index, its triggers add several changes of their own for every row.
+    before = table.count
+    table.insert_all(rows, ignore=True, alter=False)
+    return table.count - before
+
+
+def _replace_extracted_principles(db, jid: str, rows: List[Dict[str, Any]]) -> int:
+    """Swap one judgment's extracted rows for ``rows``; returns how many it now has.
+
+    Delete then insert, not INSERT OR IGNORE: a pair keeps its id from run
+    to run, so ignoring duplicates would keep the first answer for ever
+    and a retry could never correct it. Imported rows are not touched. The
+    caller commits.
+    """
+    table = _ensure_principles_table(db)
+    db.execute(
+        f"DELETE FROM {principles.TABLE_NAME} WHERE judgment_id = ? AND source = ?",
+        [jid, principles.SOURCE],
+    )
+    if rows:
+        table.insert_all(rows, ignore=True, alter=False)
+    return table.count_where("judgment_id = ? AND source = ?", [jid, principles.SOURCE])
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+# --- 4a: SG-LegalCite import -------------------------------------------------
+
+
+def _legalcite_csv_path(source: str) -> Path:
+    """The CSV on disk: ``source`` itself, or its download in the cache dir.
+
+    A download is kept, so a build that fails later can be re-run without
+    fetching 764 MB again. It is written to a ``.part`` file and renamed
+    when complete, so an interrupted download is never mistaken for the
+    file.
+    """
+    if not source.startswith(("http://", "https://")):
+        path = Path(source)
+        if not path.is_file():
+            raise FileNotFoundError(f"no such file: {source}")
+        return path
+    LEGALCITE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dest = LEGALCITE_CACHE_DIR / (source.rsplit("/", 1)[-1].split("?")[0] or legalcite.DATASET_FILE)
+    if dest.is_file() and dest.stat().st_size > 0:
+        click.echo(f"Phase 4a: using cached download {dest}")
+        return dest
+    part = dest.with_suffix(dest.suffix + ".part")
+    click.echo(f"Phase 4a: downloading {source}")
+    with httpx.stream(
+        "GET",
+        source,
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+        timeout=httpx.Timeout(60.0, read=300.0),
+    ) as response:
+        response.raise_for_status()
+        done = 0
+        with open(part, "wb") as fh:
+            for chunk in response.iter_bytes(chunk_size=1 << 20):
+                fh.write(chunk)
+                done += len(chunk)
+    os.replace(part, dest)
+    click.echo(f"Phase 4a: downloaded {done / 1e6:.0f} MB to {dest}")
+    return dest
+
+
+def _resolve_cited(
+    catalog: Catalog,
+    memo: Dict[str, principles.Resolved],
+    cited_case: str,
+    citing: Optional[Dict[str, Any]],
+) -> principles.Resolved:
+    """Link a cited-case string to the catalog, once per distinct string.
+
+    A neutral citation links the same way whoever cites it, so the result
+    is shared. A report citation is matched by case name, and there the
+    citing judgment matters: it cannot cite itself or a later decision.
+    The shared result is re-done for this citing judgment only when it is a
+    tie or points at a judgment the citer could not have cited.
+    """
+    resolved = memo.get(cited_case)
+    if resolved is None:
+        resolved = memo[cited_case] = principles.resolve_cited_case(catalog, cited_case)
+    if citing is None or resolved.tier in (None, "exact"):
+        return resolved
+    target = catalog.by_id.get(resolved.judgment_id) if resolved.judgment_id else None
+    citing_date = citing.get("decision_date") or None
+    impossible = target is not None and (
+        target.id == citing["id"] or (citing_date and target.decision_date > citing_date)
+    )
+    if resolved.tier == "tied" or impossible:
+        return principles.resolve_cited_case(catalog, cited_case, citing["id"], citing_date)
+    return resolved
+
+
+def _phase4_import_stats(**overrides: int) -> Dict[str, int]:
+    stats = {"imported": 0, "import_skipped": 0, "import_linked": 0, "import_failed": 0}
+    stats.update(overrides)
+    return stats
+
+
+def _run_phase4_import(existing_table: Optional[Table]) -> Dict[str, int]:
+    """Load SG-LegalCite into ``citation_principles``. One-off, on request.
+
+    Keys: ``imported`` (rows added this run), ``import_skipped`` (records
+    that are not a case–principle pair), ``import_linked`` (rows whose
+    cited case resolved to a ``judgments`` row) and ``import_failed`` (1
+    when the import could not run or stopped part-way).
+
+    Ids are deterministic and inserts ignore duplicates, so a second run,
+    or a run resumed after a crash, adds only what is missing. A failure
+    is reported, not raised: the rows committed so far stay, and the build
+    still returns the judgments Phase 1 discovered.
+    """
+    if not LEGALCITE_IMPORT:
+        return _phase4_import_stats()
+    if existing_table is None:
+        click.echo("Phase 4a: no judgments table yet — import skipped.", err=True)
+        return _phase4_import_stats(import_failed=1)
+
+    db = existing_table.db
+    imported = skipped = linked = read = 0
+    try:
+        path = _legalcite_csv_path(LEGALCITE_CSV)
+        _ensure_principles_table(db)
+        catalog = Catalog.from_db(db)
+        by_url = {
+            legalcite.normalise_url(row["source_url"]).lower(): row
+            for row in db.query("select id, source_url, decision_date from judgments")
+        }
+        memo: Dict[str, principles.Resolved] = {}
+        citing_seen: set[str] = set()
+        citing_missing: set[str] = set()
+        batch: List[Dict[str, Any]] = []
+        created_at = _now_iso()
+
+        def flush() -> None:
+            nonlocal imported
+            imported += _insert_principles(db, batch)
+            db.conn.commit()
+            batch.clear()
+
+        click.echo(f"Phase 4a: importing SG-LegalCite from {path}")
+        with open(path, "rb") as fh:
+            for row in legalcite.iter_rows(fh, created_at):
+                read += 1
+                if row is None:
+                    skipped += 1
+                else:
+                    citing = by_url.get(row["source_url"].lower())
+                    if citing is not None:
+                        row["judgment_id"] = citing["id"]
+                        citing_seen.add(citing["id"])
+                    else:
+                        citing_missing.add(row["source_url"])
+                    resolved = _resolve_cited(catalog, memo, row["cited_case"], citing)
+                    row["cited_citation"] = resolved.citation
+                    row["cited_judgment_id"] = resolved.judgment_id
+                    row["cited_link_tier"] = resolved.tier
+                    linked += resolved.judgment_id is not None
+                    batch.append(row)
+                    if len(batch) >= LEGALCITE_BATCH_SIZE:
+                        flush()
+                if read % 10000 == 0:
+                    click.echo(f"  {read} records read, {imported} rows added")
+                if LEGALCITE_MAX_ROWS and read >= LEGALCITE_MAX_ROWS:
+                    click.echo(f"  stopping at JUDGMENTS_LEGALCITE_MAX_ROWS={LEGALCITE_MAX_ROWS}")
+                    break
+        flush()
+    except Exception as exc:
+        db.conn.rollback()
+        click.echo(
+            f"Phase 4a FAILED after {read} records ({imported} rows added): "
+            f"{type(exc).__name__}: {exc}",
+            err=True,
+        )
+        return _phase4_import_stats(
+            imported=imported, import_skipped=skipped, import_linked=linked, import_failed=1
+        )
+
+    click.echo(
+        f"Phase 4a complete: {read} records read, {imported} rows added, "
+        f"{read - skipped - imported} already present, {skipped} skipped; "
+        f"{linked} cited cases linked to the catalog; citing judgments: "
+        f"{len(citing_seen)} in the catalog, {len(citing_missing)} not."
+    )
+    return _phase4_import_stats(imported=imported, import_skipped=skipped, import_linked=linked)
+
+
+# --- 4b: extraction for judgments outside the snapshot -------------------------
+
+
+def load_principles_state() -> dict:
+    if PRINCIPLES_CHECKPOINT_FILE.exists():
+        try:
+            return json.loads(PRINCIPLES_CHECKPOINT_FILE.read_text())
+        except json.JSONDecodeError:
+            click.echo("Principles checkpoint was corrupt — starting fresh.", err=True)
+    return {"failures": {}}
+
+
+def save_principles_state(state: dict) -> None:
+    tmp = PRINCIPLES_CHECKPOINT_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, default=str))
+    os.replace(tmp, PRINCIPLES_CHECKPOINT_FILE)
+
+
+def _is_principles_quarantined(state: dict, jid: str, now: datetime) -> bool:
+    """True once a judgment has failed PRINCIPLES_MAX_RETRIES times, until
+    PRINCIPLES_RETRY_AFTER seconds have passed since its last attempt."""
+    entry = state.get("failures", {}).get(jid)
+    if entry is None or int(entry.get("count", 0)) < PRINCIPLES_MAX_RETRIES:
+        return False
+    try:
+        last_attempt = datetime.fromisoformat(entry.get("last_attempt") or "")
+    except ValueError:
+        return False
+    return (now - last_attempt).total_seconds() < PRINCIPLES_RETRY_AFTER
+
+
+def _record_principles_failure(state: dict, jid: str, error: str) -> None:
+    entry = state.setdefault("failures", {}).setdefault(jid, {"count": 0})
+    entry["count"] = int(entry.get("count", 0)) + 1
+    entry["last_error"] = error[:500]
+    entry["last_attempt"] = _now_iso()
+    save_principles_state(state)
+
+
+def _principles_where() -> Tuple[str, List[Any]]:
+    """WHERE clause and parameters for judgments still awaiting Phase 4b."""
+    marks = ", ".join("?" for _ in PRINCIPLES_COURTS)
+    where = (
+        "has_content = 1 AND principles_extracted_at IS NULL"
+        f" AND court IN ({marks}) AND decision_date >= ?"
+        f" AND id NOT IN (SELECT judgment_id FROM {principles.TABLE_NAME}"
+        " WHERE source = ? AND judgment_id IS NOT NULL)"
+    )
+    return where, [*PRINCIPLES_COURTS, PRINCIPLES_SINCE, legalcite.SOURCE]
+
+
+def _phase4_extract_stats(**overrides: int) -> Dict[str, int]:
+    stats = {
+        "principles": 0,
+        "principle_judgments": 0,
+        "principles_failed": 0,
+        "principles_quarantined": 0,
+        "principles_backlog": 0,
+    }
+    stats.update(overrides)
+    return stats
+
+
+def _run_phase4_extract(existing_table: Optional[Table]) -> Dict[str, int]:
+    """Extract case–principle rows for judgments the snapshot does not cover.
+
+    Keys: ``principles`` (rows written), ``principle_judgments`` (judgments
+    completed, including those that cite no Singapore case),
+    ``principles_failed`` (attempts that did not complete),
+    ``principles_quarantined`` (skipped) and ``principles_backlog``
+    (judgments still waiting).
+
+    A judgment is marked done (``principles_extracted_at``) only when every
+    citing paragraph got an answer from the model: a principle, or an
+    explicit "not relied on". The mark and the rows go in one transaction.
+
+    Two things leave a judgment unmarked, count as a failed attempt against
+    it and bring it back on a later build: the LLM call raising (nothing is
+    written), and any reply that could not be used (the rows from the
+    usable replies are written, so the table holds a partial set for a
+    judgment whose mark is still NULL). Every attempt replaces the
+    judgment's earlier extracted rows, so a retry corrects them.
+    """
+    if existing_table is None or not PRINCIPLES_COURTS:
+        return _phase4_extract_stats()
+    if not PRINCIPLES_ENABLED:
+        click.echo("Phase 4: disabled (JUDGMENTS_PRINCIPLES_ENABLED=0) — skipping.")
+        return _phase4_extract_stats()
+    if "has_content" not in existing_table.columns_dict:
+        return _phase4_extract_stats()  # Phase 2 has never run
+
+    db = existing_table.db
+    _ensure_phase4_columns(existing_table)
+    _ensure_principles_table(db)
+    where, params = _principles_where()
+
+    client = summarization.make_client()
+    if client is None:
+        click.echo("Phase 4: LLM not configured (LLM_BASE_URL unset) — skipping.")
+        return _phase4_extract_stats(principles_backlog=existing_table.count_where(where, params))
+
+    select = ["id", "citation", "case_name", "court", "decision_date", "source_url"]
+    if "summary" in existing_table.columns_dict:
+        select.append("summary")
+    candidates = list(
+        existing_table.rows_where(
+            where, params, order_by="decision_date DESC", select=", ".join(select)
+        )
+    )
+    if not candidates:
+        click.echo("Phase 4: no judgments need principle extraction.")
+        return _phase4_extract_stats()
+
+    model = summarization.resolve_model()
+    catalog = Catalog.from_db(db)
+    state = load_principles_state()
+    now = datetime.now()
+    click.echo(
+        f"Phase 4: extracting principles for up to {PRINCIPLES_MAX_PER_RUN} / "
+        f"{len(candidates)} judgments (model={model}, since={PRINCIPLES_SINCE or 'all'})"
+    )
+
+    def call(messages: List[Dict[str, str]]) -> str:
+        return summarization._call_once(messages, model, client, max_tokens=600)
+
+    rows_added = done = failed = quarantined = attempted = consecutive = 0
+    for citing in candidates:
+        if attempted >= PRINCIPLES_MAX_PER_RUN:
+            break
+        if consecutive >= PRINCIPLES_MAX_CONSECUTIVE_FAILURES:
+            click.echo(
+                f"Phase 4: {consecutive} judgments failed in a row — stopping this run.", err=True
+            )
+            break
+        jid = citing["id"]
+        if _is_principles_quarantined(state, jid, now):
+            quarantined += 1
+            continue
+        attempted += 1
+        label = f"[{citing.get('court') or '?'}] {citing.get('citation') or jid}"
+        fragments = list(
+            db[FRAGMENTS_TABLE_NAME].rows_where(
+                "judgment_id = ?",
+                [jid],
+                order_by="ordinal",
+                select="id, ordinal, paragraph_number, content_text, footnote_text",
+            )
+        )
+        try:
+            result = principles.extract_judgment(
+                citing,
+                fragments,
+                catalog,
+                call,
+                model=model,
+                created_at=_now_iso(),
+                make_id=make_id,
+                context=PRINCIPLES_CONTEXT,
+                limit=PRINCIPLES_MAX_CITATIONS,
+            )
+            written = _replace_extracted_principles(db, jid, result.rows)
+            if result.complete:
+                _update_row(existing_table, jid, {"principles_extracted_at": _now_iso()})
+            db.conn.commit()
+        except Exception as exc:
+            db.conn.rollback()
+            failed += 1
+            consecutive += 1
+            _record_principles_failure(state, jid, f"{type(exc).__name__}: {exc}")
+            click.echo(f"  {attempted}/{PRINCIPLES_MAX_PER_RUN} {label} → failed: {exc}", err=True)
+            continue
+
+        rows_added += written
+        detail = f"{written} principles from {result.cited} citing paragraphs"
+        if not result.complete:
+            # Not marked done: the model answered some paragraphs with
+            # something that is neither a principle nor a "no". Whatever
+            # usable rows there are stay, and the judgment comes back.
+            failed += 1
+            consecutive += 1
+            problem = f"{result.bad_responses} of {result.cited} replies unusable"
+            _record_principles_failure(state, jid, problem)
+            click.echo(
+                f"  {attempted}/{PRINCIPLES_MAX_PER_RUN} {label} → incomplete: {problem}; "
+                f"{detail} kept, will retry",
+                err=True,
+            )
+            continue
+
+        consecutive = 0
+        done += 1
+        if state.get("failures", {}).pop(jid, None) is not None:
+            save_principles_state(state)
+        if result.not_relied_on:
+            detail += f" ({result.not_relied_on} not relied on)"
+        click.echo(f"  {attempted}/{PRINCIPLES_MAX_PER_RUN} {label} → {detail}")
+
+    backlog = existing_table.count_where(where, params)
+    click.echo(
+        f"Phase 4 complete: {rows_added} principles written, {done} judgments done, {failed} failed, "
+        f"{quarantined} quarantined; {backlog} judgments remain."
+    )
+    return _phase4_extract_stats(
+        principles=rows_added,
+        principle_judgments=done,
+        principles_failed=failed,
+        principles_quarantined=quarantined,
+        principles_backlog=backlog,
+    )
+
+
+def _run_phase4(existing_table: Optional[Table]) -> Dict[str, int]:
+    """Import (when asked) then extract. The import goes first so extraction
+    never spends LLM calls on a judgment the snapshot already covers."""
+    return {**_run_phase4_import(existing_table), **_run_phase4_extract(existing_table)}
+
+
+# =============================================================================
 # PHASE 1 — DISCOVERY
 # =============================================================================
 def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
@@ -1399,6 +1903,10 @@ def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
     # connection pool.
     p3 = _run_phase3(existing_table)
 
+    # Phase 4 reads fragments Phase 2 wrote and, for the facts extract, the
+    # summary Phase 3 wrote, so it runs last.
+    p4 = _run_phase4(existing_table)
+
     # Surface enrichment work on the build status line and in --json —
     # zeeker reads (and clears) this module-level dict on every exit path,
     # including the Skip raised below.
@@ -1408,12 +1916,22 @@ def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
         notes_parts.append(f"discovery aborted ({abort_reason})")
     notes_parts.append(f"phase2 +{p2['extracted']} extracted ({p2['backlog']} backlog)")
     notes_parts.append(f"phase3 +{summarised} summarised ({p3['backlog']} backlog)")
+    notes_parts.append(
+        f"phase4 +{p4['principles']} principles from {p4['principle_judgments']} judgments "
+        f"({p4['principles_backlog']} backlog)"
+    )
+    if LEGALCITE_IMPORT:
+        outcome = "FAILED, " if p4["import_failed"] else ""
+        notes_parts.append(f"sg-legalcite import {outcome}+{p4['imported']} rows")
     global __zeeker_report__
     __zeeker_report__ = {
         "extracted": p2["extracted"],
         "summarised": summarised,
         "extract_backlog": p2["backlog"],
         "summary_backlog": p3["backlog"],
+        "principles": p4["principles"],
+        "principles_imported": p4["imported"],
+        "principles_backlog": p4["principles_backlog"],
         "notes": "; ".join(notes_parts),
     }
 
@@ -1422,7 +1940,9 @@ def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
     # "blocked" Skip so the freshness marker does not advance. Any partial
     # progress (staged rows, enriched or summarised docs) is persisted by
     # returning normally instead.
-    enrichment_worked = (p2["extracted"] + p2["empty"] + summarised) > 0
+    enrichment_worked = (
+        p2["extracted"] + p2["empty"] + summarised + p4["principle_judgments"] + p4["imported"]
+    ) > 0
     if abort_reason is not None and not staged and not enrichment_worked:
         raise Skip(f"discovery aborted: {abort_reason}", kind="blocked")
 
