@@ -133,7 +133,8 @@ def llm(monkeypatch):
             raise state["error"]
         if messages[0]["content"] == principles.FACTS_SYSTEM_PROMPT:
             return "A claim for damages between two neighbours."
-        return state["reply"]
+        reply = state["reply"]
+        return reply(messages[1]["content"]) if callable(reply) else reply
 
     # judgments imports its siblings by bare name (as zeeker loads them), so
     # the module to patch is the one it holds, not resources.summarization.
@@ -299,6 +300,72 @@ class TestExtract:
         stats = judgments._run_phase4_extract(table)
         assert stats["principles"] == 2
         assert judgments.load_principles_state()["failures"] == {}
+
+    def test_unusable_replies_do_not_mark_the_judgment_done(self, table, llm):
+        llm["reply"] = "{}"
+        stats = judgments._run_phase4_extract(table)
+        assert stats["principle_judgments"] == 0 and stats["principles_failed"] == 1
+        assert stats["principles_backlog"] == 1
+        assert rows(table) == []
+        (unmarked,) = table.rows_where("id = ?", [NEW["id"]])
+        assert unmarked["principles_extracted_at"] is None
+        failure = judgments.load_principles_state()["failures"][NEW["id"]]
+        assert failure["count"] == 1 and "2 of 2 replies unusable" in failure["last_error"]
+
+    def test_partial_rows_are_kept_and_replaced_when_a_retry_completes(self, table, llm):
+        # First attempt: one usable reply, one not. The usable row is kept
+        # but the judgment is not marked done.
+        llm["reply"] = lambda user: GOOD_REPLY if "Suria" in user.split("\n")[0] else "garbage"
+        stats = judgments._run_phase4_extract(table)
+        assert stats["principles"] == 1 and stats["principle_judgments"] == 0
+        assert [r["cited_judgment_id"] for r in rows(table)] == [SURIA["id"]]
+        (unmarked,) = table.rows_where("id = ?", [NEW["id"]])
+        assert unmarked["principles_extracted_at"] is None
+
+        # The retry answers everything: both rows, marked, failure cleared.
+        llm["reply"] = GOOD_REPLY
+        stats = judgments._run_phase4_extract(table)
+        assert stats["principles"] == 2 and stats["principle_judgments"] == 1
+        assert len(rows(table)) == 2
+        (marked,) = table.rows_where("id = ?", [NEW["id"]])
+        assert marked["principles_extracted_at"]
+        assert judgments.load_principles_state()["failures"] == {}
+
+    def test_a_rerun_corrects_a_row_instead_of_keeping_the_first_answer(self, table, llm):
+        judgments._run_phase4_extract(table)
+        before = {r["id"]: r["key_principle"] for r in rows(table)}
+        table.db.execute("UPDATE judgments SET principles_extracted_at = NULL")
+        llm["reply"] = json.dumps(
+            {
+                "key_principle": "A corrected statement of the principle the case stands for.",
+                "issue": "Whether the first answer was wrong.",
+                "issue_group": "Professional conduct",
+            }
+        )
+        judgments._run_phase4_extract(table)
+        after = {r["id"]: r["key_principle"] for r in rows(table)}
+        assert after.keys() == before.keys()  # same pairs, same ids
+        assert set(after.values()) == {
+            "A corrected statement of the principle the case stands for."
+        }
+
+    def test_a_rerun_drops_rows_the_model_now_says_are_not_relied_on(self, table, llm):
+        judgments._run_phase4_extract(table)
+        table.db.execute("UPDATE judgments SET principles_extracted_at = NULL")
+        llm["reply"] = '{"key_principle": ""}'
+        stats = judgments._run_phase4_extract(table)
+        assert stats["principle_judgments"] == 1 and rows(table) == []
+
+    def test_extraction_never_touches_imported_rows(self, table, llm, importing, monkeypatch):
+        monkeypatch.setattr(judgments, "PRINCIPLES_SINCE", "")
+        judgments._run_phase4_import(table)
+        imported = rows(table, "source = 'sg-legalcite'")
+        # Force extraction onto a judgment the import covers, as an operator
+        # widening the scope by hand might.
+        monkeypatch.setattr(judgments.legalcite, "SOURCE", "none-covered")
+        judgments._run_phase4_extract(table)
+        assert rows(table, "source = 'sg-legalcite'") == imported
+        assert rows(table, f"judgment_id = '{ARIFFIN['id']}' and source = 'zeeker-llm'")
 
     def test_repeated_failures_are_quarantined(self, table, llm, monkeypatch):
         monkeypatch.setattr(judgments, "PRINCIPLES_MAX_RETRIES", 2)

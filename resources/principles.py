@@ -356,9 +356,12 @@ def _clean(value: Any) -> str:
 def parse_principle(reply: str) -> Optional[Dict[str, str]]:
     """The three fields from the model's reply.
 
-    Returns None when the model says the case is not relied on for a
-    proposition of law. Raises ``BadResponse`` when the reply is not the
-    JSON object asked for or the principle is too thin to be one.
+    Returns None only for an explicit negative: a ``key_principle`` key
+    that is present and holds an empty string, which is how the prompt
+    tells the model to say the case is not relied on for a proposition of
+    law. Raises ``BadResponse`` for everything that is not an answer: no
+    JSON object, a missing or non-string ``key_principle`` (so ``{}`` is a
+    bad reply, not a "no"), or a principle too thin to be one.
     """
     m = _JSON_RE.search(reply or "")
     if not m:
@@ -369,7 +372,9 @@ def parse_principle(reply: str) -> Optional[Dict[str, str]]:
         raise BadResponse(f"invalid JSON: {exc.msg}") from exc
     if not isinstance(data, dict):
         raise BadResponse("reply is not a JSON object")
-    principle = _clean(data.get("key_principle"))
+    if not isinstance(data.get("key_principle"), str):
+        raise BadResponse("reply has no key_principle string")
+    principle = _clean(data["key_principle"])
     if not principle:
         return None
     if len(principle.split()) < MIN_PRINCIPLE_WORDS:
@@ -448,8 +453,9 @@ def make_row(
     """One ``citation_principles`` row for an extracted pair.
 
     The id hashes the citing judgment, the citing fragment and the cited
-    case, not the model's words, so a re-run with another model replaces
-    nothing and duplicates nothing: delete the judgment's rows to redo it.
+    case, not the model's words, so a pair keeps its id across runs and
+    models. A re-run does not rely on that to update a row: the caller
+    deletes the judgment's extracted rows and writes the new set.
     """
     r = cited.resolved
     citing_court = citing.get("court") or court_from_citation(citing.get("citation") or "")
@@ -483,6 +489,11 @@ class JudgmentResult:
     not_relied_on: int  # model said the case carries no proposition here
     bad_responses: int  # replies that could not be used
 
+    @property
+    def complete(self) -> bool:
+        """Every pair got an answer, a principle or an explicit negative."""
+        return self.bad_responses == 0
+
 
 def extract_judgment(
     citing: dict,
@@ -498,10 +509,11 @@ def extract_judgment(
 ) -> JudgmentResult:
     """All case–principle rows for one judgment.
 
-    An unusable reply skips that pair and is counted; the judgment still
-    completes. An exception from ``call`` (the endpoint is down, the model
-    timed out) propagates, so the caller can leave the judgment for a later
-    run instead of recording it as done with rows missing.
+    An unusable reply skips that pair and is counted in
+    ``bad_responses``; the rows from the usable replies are still returned.
+    The caller must not treat a result with ``bad_responses`` as complete.
+    An exception from ``call`` (the endpoint is down, the model timed out)
+    propagates, so nothing at all is recorded for that attempt.
     """
     cited = citing_paragraphs(fragments, catalog, citing, context=context, limit=limit)
     if not cited:

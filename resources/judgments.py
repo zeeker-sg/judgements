@@ -189,7 +189,8 @@ PRINCIPLES_CONTEXT = int(os.environ.get("JUDGMENTS_PRINCIPLES_CONTEXT", "2"))
 PRINCIPLES_MAX_RETRIES = int(os.environ.get("JUDGMENTS_PRINCIPLES_MAX_RETRIES", "3"))
 PRINCIPLES_RETRY_AFTER = int(os.environ.get("JUDGMENTS_PRINCIPLES_RETRY_AFTER", "604800"))
 # Stop the phase after this many judgments fail in a row: the endpoint is
-# down, and the rest of the batch would only fail the same way.
+# down or the model is not returning usable replies, and the rest of the
+# batch would only fail the same way.
 PRINCIPLES_MAX_CONSECUTIVE_FAILURES = 3
 PRINCIPLES_CHECKPOINT_FILE = Path("checkpoint_judgments_principles.json")
 
@@ -1306,6 +1307,24 @@ def _insert_principles(db, rows: List[Dict[str, Any]]) -> int:
     return table.count - before
 
 
+def _replace_extracted_principles(db, jid: str, rows: List[Dict[str, Any]]) -> int:
+    """Swap one judgment's extracted rows for ``rows``; returns how many it now has.
+
+    Delete then insert, not INSERT OR IGNORE: a pair keeps its id from run
+    to run, so ignoring duplicates would keep the first answer for ever
+    and a retry could never correct it. Imported rows are not touched. The
+    caller commits.
+    """
+    table = _ensure_principles_table(db)
+    db.execute(
+        f"DELETE FROM {principles.TABLE_NAME} WHERE judgment_id = ? AND source = ?",
+        [jid, principles.SOURCE],
+    )
+    if rows:
+        table.insert_all(rows, ignore=True, alter=False)
+    return table.count_where("judgment_id = ? AND source = ?", [jid, principles.SOURCE])
+
+
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -1505,6 +1524,14 @@ def _is_principles_quarantined(state: dict, jid: str, now: datetime) -> bool:
     return (now - last_attempt).total_seconds() < PRINCIPLES_RETRY_AFTER
 
 
+def _record_principles_failure(state: dict, jid: str, error: str) -> None:
+    entry = state.setdefault("failures", {}).setdefault(jid, {"count": 0})
+    entry["count"] = int(entry.get("count", 0)) + 1
+    entry["last_error"] = error[:500]
+    entry["last_attempt"] = _now_iso()
+    save_principles_state(state)
+
+
 def _principles_where() -> Tuple[str, List[Any]]:
     """WHERE clause and parameters for judgments still awaiting Phase 4b."""
     marks = ", ".join("?" for _ in PRINCIPLES_COURTS)
@@ -1532,15 +1559,22 @@ def _phase4_extract_stats(**overrides: int) -> Dict[str, int]:
 def _run_phase4_extract(existing_table: Optional[Table]) -> Dict[str, int]:
     """Extract case–principle rows for judgments the snapshot does not cover.
 
-    Keys: ``principles`` (rows added), ``principle_judgments`` (judgments
+    Keys: ``principles`` (rows written), ``principle_judgments`` (judgments
     completed, including those that cite no Singapore case),
-    ``principles_failed``, ``principles_quarantined`` (skipped) and
-    ``principles_backlog`` (judgments still waiting).
+    ``principles_failed`` (attempts that did not complete),
+    ``principles_quarantined`` (skipped) and ``principles_backlog``
+    (judgments still waiting).
 
-    A judgment is marked done (``principles_extracted_at``) in the same
-    transaction as its rows, so a crash leaves it either untouched or
-    complete. When the LLM call itself fails the judgment is left for a
-    later build and the failure is counted against it.
+    A judgment is marked done (``principles_extracted_at``) only when every
+    citing paragraph got an answer from the model: a principle, or an
+    explicit "not relied on". The mark and the rows go in one transaction.
+
+    Two things leave a judgment unmarked, count as a failed attempt against
+    it and bring it back on a later build: the LLM call raising (nothing is
+    written), and any reply that could not be used (the rows from the
+    usable replies are written, so the table holds a partial set for a
+    judgment whose mark is still NULL). Every attempt replaces the
+    judgment's earlier extracted rows, so a retry corrects them.
     """
     if existing_table is None or not PRINCIPLES_COURTS:
         return _phase4_extract_stats()
@@ -1619,36 +1653,46 @@ def _run_phase4_extract(existing_table: Optional[Table]) -> Dict[str, int]:
                 context=PRINCIPLES_CONTEXT,
                 limit=PRINCIPLES_MAX_CITATIONS,
             )
-            added = _insert_principles(db, result.rows)
-            _update_row(existing_table, jid, {"principles_extracted_at": _now_iso()})
+            written = _replace_extracted_principles(db, jid, result.rows)
+            if result.complete:
+                _update_row(existing_table, jid, {"principles_extracted_at": _now_iso()})
             db.conn.commit()
         except Exception as exc:
             db.conn.rollback()
             failed += 1
             consecutive += 1
-            entry = state.setdefault("failures", {}).setdefault(jid, {"count": 0})
-            entry["count"] = int(entry.get("count", 0)) + 1
-            entry["last_error"] = f"{type(exc).__name__}: {exc}"[:500]
-            entry["last_attempt"] = _now_iso()
-            save_principles_state(state)
+            _record_principles_failure(state, jid, f"{type(exc).__name__}: {exc}")
             click.echo(f"  {attempted}/{PRINCIPLES_MAX_PER_RUN} {label} → failed: {exc}", err=True)
+            continue
+
+        rows_added += written
+        detail = f"{written} principles from {result.cited} citing paragraphs"
+        if not result.complete:
+            # Not marked done: the model answered some paragraphs with
+            # something that is neither a principle nor a "no". Whatever
+            # usable rows there are stay, and the judgment comes back.
+            failed += 1
+            consecutive += 1
+            problem = f"{result.bad_responses} of {result.cited} replies unusable"
+            _record_principles_failure(state, jid, problem)
+            click.echo(
+                f"  {attempted}/{PRINCIPLES_MAX_PER_RUN} {label} → incomplete: {problem}; "
+                f"{detail} kept, will retry",
+                err=True,
+            )
             continue
 
         consecutive = 0
         done += 1
-        rows_added += added
         if state.get("failures", {}).pop(jid, None) is not None:
             save_principles_state(state)
-        detail = f"{added} principles from {result.cited} citing paragraphs"
-        if result.not_relied_on or result.bad_responses:
-            detail += (
-                f" ({result.not_relied_on} not relied on, {result.bad_responses} unusable replies)"
-            )
+        if result.not_relied_on:
+            detail += f" ({result.not_relied_on} not relied on)"
         click.echo(f"  {attempted}/{PRINCIPLES_MAX_PER_RUN} {label} → {detail}")
 
     backlog = existing_table.count_where(where, params)
     click.echo(
-        f"Phase 4 complete: {rows_added} principles from {done} judgments, {failed} failed, "
+        f"Phase 4 complete: {rows_added} principles written, {done} judgments done, {failed} failed, "
         f"{quarantined} quarantined; {backlog} judgments remain."
     )
     return _phase4_extract_stats(

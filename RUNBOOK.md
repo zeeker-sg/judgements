@@ -213,8 +213,11 @@ four phases in order:
      `JUDGMENTS_PRINCIPLES_SINCE` that have content, are not covered by an
      imported row and have `principles_extracted_at IS NULL`; finds the
      Singapore cases each cites by rule, asks the LLM what each is cited
-     for, and writes the rows with the judgment's
-     `principles_extracted_at` mark in one transaction.
+     for, and replaces the judgment's extracted rows with the answers. The
+     judgment's `principles_extracted_at` mark is set only if every reply
+     was usable. `→ incomplete: N of M replies unusable` on stderr means
+     the usable rows were kept, the mark was not set, and the judgment
+     will be retried; it counts in `principles_failed`.
 
 ### One-off: importing SG-LegalCite
 

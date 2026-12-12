@@ -193,12 +193,20 @@ class TestParsePrinciple:
         reply = '{"key_principle": "", "issue": "", "issue_group": ""}'
         assert principles.parse_principle(reply) is None
 
+    def test_explicit_negative_needs_only_the_empty_principle(self):
+        assert principles.parse_principle('{"key_principle": ""}') is None
+        assert principles.parse_principle('{"key_principle": "  "}') is None
+
     @pytest.mark.parametrize(
         "reply",
         [
             "",
             "I cannot help.",
             "{not json}",
+            "{}",
+            '{"issue": "Whether x", "issue_group": "Contract"}',
+            '{"key_principle": null}',
+            '{"key_principle": 42}',
             '{"key_principle": "Too short."}',
             '{"key_principle": 42, "issue": "x"}' * 2,
         ],
@@ -207,8 +215,11 @@ class TestParsePrinciple:
         with pytest.raises(principles.BadResponse):
             principles.parse_principle(reply)
 
-    def test_non_string_principle_is_treated_as_missing(self):
-        assert principles.parse_principle('{"key_principle": 42}') is None
+    def test_an_empty_object_is_not_a_negative(self):
+        # A model that returns {} has not said "not relied on"; it has not
+        # answered. Counting it as a negative would silently drop the pair.
+        with pytest.raises(principles.BadResponse, match="no key_principle"):
+            principles.parse_principle("{}")
 
 
 class TestFactsInput:
@@ -270,6 +281,15 @@ class TestExtractJudgment:
             CITING, FRAGMENTS, catalog, call, model="m", created_at="NOW", make_id=make_id
         )
         assert (len(result.rows), result.not_relied_on, result.bad_responses) == (1, 1, 1)
+        assert not result.complete
+
+    def test_complete_when_every_reply_is_an_answer(self, catalog):
+        good = json.dumps(TestParsePrinciple.GOOD)
+        call = self._call([good, '{"key_principle": ""}', good])
+        result = principles.extract_judgment(
+            CITING, FRAGMENTS, catalog, call, model="m", created_at="NOW", make_id=make_id
+        )
+        assert result.complete and result.not_relied_on == 1
 
     def test_no_citations_means_no_calls(self, catalog):
         call = self._call([])

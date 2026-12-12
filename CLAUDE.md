@@ -384,9 +384,12 @@ description in `zeeker.toml` carries the scores; keep them there.
 - Each `Cited Case` string ("Re Suria Shaik Aziz [2023] 5 SLR 1272") goes
   through `citation_rules.detect` and `citation_linker.link_mention`.
   `cited_link_tier` records how it fared; only linked tiers fill
-  `cited_judgment_id`. Tie-breaking from the citing passage is not
-  available here (there is no passage), so more report citations stay
-  `tied` than in Phase 4b.
+  `cited_judgment_id`.
+- Neither phase uses the linker's passage-based tie-breakers
+  (`break_tie_by_cues`, `break_tie_by_text`, `break_tie_by_pinpoint`): 4a
+  has no citing passage to give them, and 4b has one but does not call
+  them. A report citation that ties stays `tied` in both. Only the tier is
+  stored, not the tied candidates.
 - Ids are deterministic and inserts are `INSERT OR IGNORE`: a second run,
   or a run resumed after a crash, adds only what is missing.
 - A failure is reported (`import_failed`, `sg-legalcite import FAILED` in
@@ -413,14 +416,22 @@ description in `zeeker.toml` carries the scores; keep them there.
 - `precedential_weight` on these rows is a hierarchy rule in
   `principles.precedential_weight`. The benchmark's rule is not in its
   published code, so the two sources may label the same pair differently.
-- A judgment's rows and its `principles_extracted_at` mark are written in
-  one transaction. A reply that cannot be parsed skips that pair; an LLM
-  call that raises leaves the whole judgment for a later build and counts
-  against it in `checkpoint_judgments_principles.json`
-  (`JUDGMENTS_PRINCIPLES_MAX_RETRIES`, then quarantined for
-  `JUDGMENTS_PRINCIPLES_RETRY_AFTER`). Three failed judgments in a row end
-  the phase for that build.
-- To redo a judgment: delete its `zeeker-llm` rows and set
+- A reply is one of three things. A principle becomes a row. An explicit
+  negative, `"key_principle": ""`, means the case is not relied on and
+  writes nothing. Anything else is unusable: no JSON, `{}`, a missing or
+  non-string `key_principle`, a principle under five words.
+- A judgment is marked done (`principles_extracted_at`) only when no reply
+  was unusable; the mark and the rows go in one transaction. With any
+  unusable reply the usable rows are still written but the mark stays
+  NULL, so **a judgment with rows and a NULL mark is a partial set**.
+- An unusable reply, or an LLM call that raises (nothing written), counts
+  as a failed attempt in `checkpoint_judgments_principles.json`. The
+  judgment is retried on later builds, then quarantined for
+  `JUDGMENTS_PRINCIPLES_RETRY_AFTER` after
+  `JUDGMENTS_PRINCIPLES_MAX_RETRIES` failures. Three failed judgments in a
+  row end the phase for that build.
+- Every attempt deletes the judgment's `zeeker-llm` rows and writes the
+  new set, so a retry corrects earlier rows. To redo a judgment, set its
   `principles_extracted_at` to NULL.
 
 **Import path gotcha.** `citation_linker.py` imports `citation_rules` as
