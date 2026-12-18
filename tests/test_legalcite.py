@@ -178,3 +178,62 @@ class TestIterRows:
     def test_wrong_file_is_refused(self):
         with pytest.raises(legalcite.MissingColumnsError):
             list(legalcite.iter_rows(io.BytesIO(b"a,b\n1,2\n"), NOW))
+
+    def test_published_v2_file_layout(self):
+        """COMBINED_ALL_CASES_FINAL_V2.csv as published: different header names
+        from the README, no cited-court or weight column (values invented)."""
+        v2_headers = [
+            "Judgment_URL",
+            "Judgment_Reference",
+            "Year",
+            "Court_Type",
+            "Case_Number",
+            "Case Name",
+            "Current Court Level",
+            "Fact_Query",
+            "Cited Case",
+            "Paragraph",
+            "Key Principles Illustrated",
+            "Issue",
+            "Issue Group",
+        ]
+        rec = {
+            "Judgment_URL": "https://www.elitigation.sg/gd/s/2000_SGCA_1",
+            "Judgment_Reference": "[2000] SGCA 1",
+            "Year": "2000",
+            "Court_Type": "SGCA",
+            "Case_Number": "1",
+            "Case Name": "Alpha v Beta",
+            "Current Court Level": "Singapore Court of Appeal",
+            "Fact_Query": "A dispute about an invented contract.",
+            "Cited Case": "Gamma v Delta [1998]",
+            "Paragraph": "INVENTED JUDGMENT TEXT\nover two lines",
+            "Key Principles Illustrated": "An invented principle stated for testing only.",
+            "Issue": "Whether the invented term applies",
+            "Issue Group": "Contract",
+        }
+        out = io.StringIO()
+        writer = csv.DictWriter(out, fieldnames=v2_headers)
+        writer.writeheader()
+        writer.writerow(rec)
+        (row,) = legalcite.iter_rows(io.BytesIO(out.getvalue().encode("utf-8")), NOW)
+        assert row["source_url"] == "https://www.elitigation.sg/gd/s/2000_SGCA_1"
+        assert row["judgment_id"] == legalcite.make_id(row["source_url"])
+        assert row["citing_citation"] == "[2000] SGCA 1"
+        assert row["facts"] == "A dispute about an invented contract."
+        assert row["cited_case"] == "Gamma v Delta [1998]"
+        # The citing court's level must not be taken for the cited court's.
+        assert row["cited_court_level"] is None
+        assert row["precedential_weight"] is None
+        assert "INVENTED JUDGMENT TEXT" not in repr(row)
+
+    def test_readme_name_wins_when_both_are_present(self):
+        headers = HEADERS + ["Judgment_URL"]
+        rec = record()
+        rec["Judgment_URL"] = "https://www.elitigation.sg/gd/s/1999_SGHC_9"
+        out = io.StringIO()
+        writer = csv.DictWriter(out, fieldnames=headers)
+        writer.writeheader()
+        writer.writerow(rec)
+        (row,) = legalcite.iter_rows(io.BytesIO(out.getvalue().encode("utf-8")), NOW)
+        assert row["source_url"] == "https://www.elitigation.sg/gd/s/2025_SGHC_156"

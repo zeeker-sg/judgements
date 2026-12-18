@@ -64,6 +64,21 @@ COL_WEIGHT = "Precedential Weight (Binding, Comity, or Persuasive)"
 
 REQUIRED_COLUMNS = (COL_URL, COL_CITED_CASE, COL_PRINCIPLE)
 
+# The published file, COMBINED_ALL_CASES_FINAL_V2.csv (checked 2026-12-13,
+# 100,890 records), names its columns differently from the README:
+#   Judgment_URL, Judgment_Reference, Year, Court_Type, Case_Number,
+#   Case Name, Current Court Level, Fact_Query, Cited Case, Paragraph,
+#   Key Principles Illustrated, Issue, Issue Group
+# Map its names onto the README's. It has no column for the cited court's
+# level and none for precedential weight, so on rows imported from it those
+# two fields stay NULL. "Current Court Level" is the citing court's level and
+# is deliberately not mapped to COL_CITED_COURT_LEVEL.
+COLUMN_ALIASES = {
+    "Judgment_URL": COL_URL,
+    "Judgment_Reference": COL_CITATION,
+    "Fact_Query": COL_FACTS,
+}
+
 _URL_RE = re.compile(r"/gd/s/(\d{4})_(SG[A-Z]+)_(\d+)", re.IGNORECASE)
 _WEIGHTS = {"binding": "Binding", "comity": "Comity", "persuasive": "Persuasive"}
 # Cells a spreadsheet or pandas round trip leaves for a missing value.
@@ -179,6 +194,13 @@ def iter_rows(stream: BinaryIO, created_at: str) -> Iterator[Optional[Dict[str, 
     text = io.TextIOWrapper(stream, encoding="latin-1", newline="")
     reader = csv.DictReader(text)
     headers = [fix_text(h).lstrip("﻿") for h in (reader.fieldnames or [])]
+    present = set(headers)
+    # An alias is used only when the README's own name is absent, so a file
+    # carrying both keeps the README column.
+    headers = [
+        COLUMN_ALIASES[h] if h in COLUMN_ALIASES and COLUMN_ALIASES[h] not in present else h
+        for h in headers
+    ]
     missing = [c for c in REQUIRED_COLUMNS if c not in headers]
     if missing:
         raise MissingColumnsError(

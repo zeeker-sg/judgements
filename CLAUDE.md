@@ -353,8 +353,8 @@ failure tracking, disk cache for crash recovery. The deltas worth knowing:
 **What the table is.** SG-LegalCite (Lee, Feng, Du, Lee and Sun,
 AACL-IJCNLP 2026; CC BY 4.0) pairs each Singapore case a Supreme Court
 judgment cites with the principle it is cited for, the issue and the issue
-group: 100,890 pairs from 8,523 judgments, 2000 to 2025. Its `URL` column
-is the eLitigation URL that `judgments.id` is hashed from, so it joins to
+group: 100,890 pairs from 8,523 judgments, 2000 to 2025. Its
+`Judgment_URL` column is the eLitigation URL that `judgments.id` is hashed from, so it joins to
 `judgments` exactly. It is a frozen research snapshot with no update plan,
 which is why there are two writers.
 
@@ -366,7 +366,8 @@ the issue, 4.28 for the issue group, ICC(2,k) 0.54. There is no error or
 hallucination analysis and no miss rate for citation detection, which
 works from italicised HTML checked against Singapore and common foreign
 citation patterns, so some rows cite foreign cases. The paper does not say
-how `Court Level` or `Precedential Weight` were assigned. The table
+how court level or precedential weight were assigned, and the published
+file carries neither for the cited case (see 4a). The table
 description in `zeeker.toml` carries the scores; keep them there.
 
 **4a, the import (`legalcite.py`, `_run_phase4_import`).**
@@ -379,6 +380,18 @@ description in `zeeker.toml` carries the scores; keep them there.
 - **The `Paragraph` column is never imported.** It is the citing paragraph
   plus five paragraphs either side, i.e. judgment text, which this
   catalogue does not distribute. Do not add it back.
+- **The published file's headers are not the README's.**
+  `COMBINED_ALL_CASES_FINAL_V2.csv` (checked 2026-12-13) has
+  `Judgment_URL`, `Judgment_Reference`, `Year`, `Court_Type`,
+  `Case_Number`, `Case Name`, `Current Court Level`, `Fact_Query`,
+  `Cited Case`, `Paragraph`, `Key Principles Illustrated`, `Issue`,
+  `Issue Group`. `legalcite.COLUMN_ALIASES` maps the first two and
+  `Fact_Query` onto the README names. There is no cited-court or weight
+  column, so imported rows leave `cited_court_level` and
+  `precedential_weight` NULL. `Current Court Level` is the *citing*
+  court's level: do not map it to `cited_court_level`. About 49 records
+  have a sentence rather than a case in `Cited Case`; no citation is
+  detected in them, so they import unlinked (`cited_link_tier` NULL).
 - The dataset's README loads the file as latin-1. `legalcite.fix_text`
   repairs each cell whether the bytes were UTF-8 or Windows-1252.
 - Each `Cited Case` string ("Re Suria Shaik Aziz [2023] 5 SLR 1272") goes
