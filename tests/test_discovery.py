@@ -71,7 +71,7 @@ def _pacing_and_phases(monkeypatch):
     monkeypatch.setattr(judgments, "MIN_PAGES_PER_RUN", 10)
     monkeypatch.setattr(judgments, "MAX_PAGES_PER_RUN", 50)
     monkeypatch.setattr(judgments, "INCREMENTAL_STOP_THRESHOLD", 5)
-    # Neutralise Phases 2+3 — they are covered by their own test modules.
+    # Neutralise Phases 2-4 — they are covered by their own test modules.
     monkeypatch.setattr(
         judgments,
         "_run_phase2",
@@ -84,6 +84,14 @@ def _pacing_and_phases(monkeypatch):
         judgments,
         "_run_phase3",
         lambda table: {"summarised": 0, "cached": 0, "backlog": 0},
+    )
+    monkeypatch.setattr(
+        judgments,
+        "_run_phase4",
+        lambda table: {
+            **judgments._phase4_import_stats(),
+            **judgments._phase4_extract_stats(),
+        },
     )
 
 

@@ -30,6 +30,7 @@ failures and skips.
 |---|---|---|---|---|
 | `judgments` | One row per judgment. Built in three phases: Phase 1 (discovery) scrapes listing pages for catalog metadata; Phase 2 (enrichment) extracts the full judgment body from the detail page's div#divJudgement into content_text plus per-paragraph rows in judgments_fragments, and captures the court-issued summary from div#divCaseSummary; Phase 3 generates an AI research summary (Facts / Holding / Reasons) with a rolling two-pass LLM pipeline. Backfill is incremental, so during it many rows have content_text IS NULL (not yet extracted) and summary IS NULL (not yet summarised). The HTML source is eLitigation's mobile/web conversion of the judgment — the PDF at pdf_url is the authoritative version. | yes | no | `case_name`, `summary`, `court_summary` |
 | `judgments_fragments` | One row per Judg-* element of each extracted judgment — numbered paragraphs, lettered and roman sub-paragraphs, headings, quotes, list items, counsel and hearing-date blocks — in document order. This is the substrate for full-text search (every fragment's content_text is FTS-indexed) and the input the AI summariser reads. Rows are written by the judgments resource's Phase 2 (resources/judgments.py), not by this stub; ids are deterministic and inserts use INSERT OR IGNORE, so re-runs never duplicate rows. Text derives from eLitigation's web-converted HTML; html_raw preserves the source markup verbatim. | no | no | — |
+| `citation_principles` | What each cited case is cited for: one row per citing judgment, cited Singapore case and legal principle. Imported SG-LegalCite rows (`source = 'sg-legalcite'`, CC BY 4.0, 2000 to 2025) plus rows Phase 4 extracts for later judgments (`source = 'zeeker-llm'`). Written by the judgments resource's Phase 4, not by this stub. | no | no | `cited_case`, `key_principle`, `issue`, `issue_group` |
 
 **`judgments`**
 
@@ -170,7 +171,7 @@ carry the fragments table's zeeker.toml metadata — it always renders as
 
 `judgments.fetch_data()` runs **exactly once per build** (zeeker >= 0.9.0
 single-fetch lifecycle — no module reload, no second fetch pass) and runs
-three phases in order:
+four phases in order:
 
 1. **Phase 1 — discovery.** Scrapes eLitigation listing pages
    (`?CurrentPage=N`, 10 judgments/page, sorted date-desc) for catalog
@@ -201,11 +202,69 @@ three phases in order:
    repeatedly fail on the primary model escalate to the alt endpoint
    (`LLM_BASE_URL_2`), then hard-quarantine. Progress is appended to
    `phase3_progress.jsonl` for live monitoring.
+4. **Phase 4 — citation principles.** Writes `citation_principles`
+   (`citation_principles` is a stub resource like `judgments_fragments`
+   and always renders `[SKIP] … no data returned`).
+   - **4a, SG-LegalCite import.** Runs only when the build is started with
+     `JUDGMENTS_LEGALCITE_IMPORT=1` (see "One-off: importing SG-LegalCite").
+   - **4b, extraction.** Same LLM client as Phase 3; skips when
+     `LLM_BASE_URL` is unset. Picks up to `JUDGMENTS_PRINCIPLES_MAX_PER_RUN`
+     Supreme Court judgments decided on or after
+     `JUDGMENTS_PRINCIPLES_SINCE` that have content, are not covered by an
+     imported row and have `principles_extracted_at IS NULL`; finds the
+     Singapore cases each cites by rule, asks the LLM what each is cited
+     for, and replaces the judgment's extracted rows with the answers. The
+     judgment's `principles_extracted_at` mark is set only if every reply
+     was usable. `→ incomplete: N of M replies unusable` on stderr means
+     the usable rows were kept, the mark was not set, and the judgment
+     will be retried; it counts in `principles_failed`.
+
+### One-off: importing SG-LegalCite
+
+```bash
+# Needs about 1 GB free for the download (kept in .cache/legalcite/).
+JUDGMENTS_LEGALCITE_IMPORT=1 uv run zeeker build judgments --setup-fts
+
+# Or from a copy already on disk:
+JUDGMENTS_LEGALCITE_IMPORT=1 \
+JUDGMENTS_LEGALCITE_CSV=/path/to/COMBINED_ALL_CASES_FINAL_V2.csv \
+  uv run zeeker build judgments --setup-fts
+```
+
+Healthy log: `Phase 4a: importing SG-LegalCite from …` → a progress line
+every 10,000 records → `Phase 4a complete: 100890 records read, N rows
+added, …; M cited cases linked to the catalog; citing judgments: X in the
+catalog, Y not.` On a test with 100,000 synthetic records and an
+11,000-judgment catalog the import took about a minute after the download.
+
+Check the result before deploying:
+
+```bash
+uv run python -c "
+import sqlite_utils
+db = sqlite_utils.Database('zeeker-judgements.db')
+print(list(db.query('select source, count(*) n, count(cited_judgment_id) linked, count(distinct judgment_id) citing from citation_principles group by 1')))
+print(list(db.query('select cited_link_tier, count(*) n from citation_principles group by 1 order by 2 desc')))
+"
+```
+
+- `--setup-fts` is needed once, so the new table gets its FTS index.
+- Re-running is safe: ids are deterministic, so only missing rows are added.
+  `N rows added` being lower than records read on a first run means the
+  dataset repeats a (judgment, cited case, principle, issue) combination.
+- `Phase 4a FAILED …` on stderr and `sg-legalcite import FAILED` in the
+  status-line notes mean the import stopped; rows committed before the
+  failure stay. Fix the cause and run the same command again.
+- "Citing judgments … Y not" counts judgments in the dataset that this
+  catalog has not discovered. Their rows are imported with a `judgment_id`
+  that will match if the judgment is discovered later.
 
 **Status-line semantics after 0.9.0 adoption:**
 
-- Phases 2+3 report their work via `__zeeker_report__` counters:
-  `extracted`, `summarised`, `extract_backlog`, `summary_backlog`, plus a
+- Phases 2 to 4 report their work via `__zeeker_report__` counters:
+  `extracted`, `summarised`, `extract_backlog`, `summary_backlog`,
+  `principles` (rows Phase 4b added), `principles_imported` (rows Phase 4a
+  added) and `principles_backlog` (judgments waiting for Phase 4b), plus a
   `notes` string. They appear on the `[OK]`/`[SKIP]` line and in `--json`
   (`extra_counts`/`notes`).
 - Steady-state healthy build:
@@ -213,7 +272,7 @@ three phases in order:
   zero new rows discovered but real enrichment work happened. Do NOT read
   this as a dead build.
 - When discovery **aborts** (fetch failure / HTTP error / circuit
-  breaker) and no rows were staged AND Phases 2+3 did no work either, the
+  breaker) and no rows were staged AND Phases 2 to 4 did no work either, the
   resource raises `Skip("discovery aborted: <reason>", kind="blocked")` —
   the freshness marker does not advance and the skip is actionable. If
   any partial work happened (rows staged, docs extracted or summarised)
@@ -257,6 +316,12 @@ are no CI secrets because deployment is not wired up yet.
 | `LLM_BASE_URL_2` / `LLM_API_KEY_2` / `LLM_MODEL_2` | *unset* / falls back / same as primary | Phase 3: alt endpoint for docs at ≥3 primary failures. Unset → no escalation, quarantine behaviour unchanged. |
 | `JUDGMENTS_SUMMARY_MAX_BATCHES_ALT` | `5` | Phase 3: rolling-pass cap for alt-model calls (fewer, wider batches). |
 | `JUDGMENTS_SUMMARY_MAX_TOKENS_ALT` | `8192` | Phase 3: output-token floor for alt-model calls. |
+| `JUDGMENTS_LEGALCITE_IMPORT` | `0` | Phase 4a: `1` for the one build that imports SG-LegalCite. |
+| `JUDGMENTS_LEGALCITE_CSV` | the dataset's CSV on Hugging Face | Phase 4a: local path or URL of the CSV. |
+| `JUDGMENTS_PRINCIPLES_ENABLED` | `1` | Phase 4b: `0` = skip principle extraction. |
+| `JUDGMENTS_PRINCIPLES_MAX_PER_RUN` | `5` | Phase 4b: judgments per build (each up to 41 LLM calls). |
+| `JUDGMENTS_PRINCIPLES_SINCE` | `2026-01-01` | Phase 4b: earliest decision date in scope; empty also fills gaps before 2026. |
+| `JUDGMENTS_PRINCIPLES_MAX_RETRIES` / `JUDGMENTS_PRINCIPLES_RETRY_AFTER` | `3` / `604800` | Phase 4b: failed builds before quarantine, and its TTL in seconds. |
 | `JUDGMENTS_SUMMARY_TEMPERATURE` / `TOP_P` / `FREQUENCY_PENALTY` / `PRESENCE_PENALTY` / `SEED` | `0.0` / `0.9` / `0.15` / `0.1` / `42` | Phase 3: sampling knobs (deterministic extraction defaults). |
 | `JUDGMENTS_SUMMARY_REPEAT_PENALTY` / `JUDGMENTS_SUMMARY_TOP_K` | `1.2` / `20` | Phase 3: Ollama-specific knobs (via `extra_body`). |
 | `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_ENDPOINT_URL` | *unset* | `zeeker deploy` only — deployment is currently deferred. |
