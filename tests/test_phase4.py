@@ -449,3 +449,27 @@ class TestCaution:
         # Running it again changes nothing.
         judgments._ensure_principles_table(db)
         assert {r["id"]: r["caution"] for r in db["citation_principles"].rows} == got
+
+
+def test_imported_rows_get_a_court_and_weight(table, importing):
+    """The file has no court or weight columns; both come from the linker
+    and the court hierarchy, as for extracted rows."""
+    judgments._run_phase4_import(table)
+    by_case = {r["cited_case"]: r for r in rows(table) if r["source_url"].endswith("2025_SGHC_156")}
+    suria = by_case["Re Suria Shaik Aziz [2023] 5 SLR 1272"]
+    assert (suria["cited_court_level"], suria["precedential_weight"]) == (
+        principles.COURT_LEVEL_NAMES[SURIA["court"]],
+        principles.precedential_weight(SURIA["court"], ARIFFIN["court"]),
+    )
+    uzn = by_case["UZN v UZM [2021] SGCA 10"]
+    assert (uzn["cited_court_level"], uzn["precedential_weight"]) == (
+        "Singapore Court of Appeal",
+        "Binding",
+    )
+    foreign = by_case["Donoghue v Stevenson [1932] AC 562"]
+    assert foreign["cited_court_level"] is None and foreign["precedential_weight"] is None
+
+
+def test_court_from_url():
+    assert judgments._court_from_url("https://www.elitigation.sg/gd/s/2021_SGHCA_12") == "SGHCA"
+    assert judgments._court_from_url("https://example.test/x") == ""

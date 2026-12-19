@@ -410,22 +410,41 @@ model-written.
   `Cited Case`, `Paragraph`, `Key Principles Illustrated`, `Issue`,
   `Issue Group`. `legalcite.COLUMN_ALIASES` maps the first two and
   `Fact_Query` onto the README names. There is no cited-court or weight
-  column, so imported rows leave `cited_court_level` and
-  `precedential_weight` NULL. `Current Court Level` is the *citing*
+  column; both are derived as for extracted rows (`principles.
+  COURT_LEVEL_NAMES`, `principles.precedential_weight`) from the court the
+  linker finds and the citing court (`_court_from_url` when the citing
+  judgment is not in the catalog). `Current Court Level` is the *citing*
   court's level: do not map it to `cited_court_level`. About 49 records
-  have a sentence rather than a case in `Cited Case`; no citation is
-  detected in them, so they import unlinked (`cited_link_tier` NULL).
+  have a sentence rather than a case in `Cited Case`; they import unlinked.
+- **`Cited Case` is mostly a name and a year, not a citation.** 91% read
+  "Took Leng How v PP [2006]", 7.5% "Name (1991)", about 100 rows carry a
+  real citation. `principles._resolved_by_name_year` links these with
+  `citation_linker.link_report`, which matches on name and year only (the
+  same test a report citation gets). A December 2026 run over a 20% sample
+  against the 10,996-judgment catalogue: 33% linked (32% unique, 1%
+  resolved), 37% `too_early` (decided before 2000), 11% `none` (mostly
+  foreign), 10% `tied`; 37% got a weight. 25 sampled links were all the
+  right case by name; a name and year cannot always tell a trial from its
+  appeal, which is why ties stay ties.
 - The dataset's README loads the file as latin-1. `legalcite.fix_text`
   repairs each cell whether the bytes were UTF-8 or Windows-1252.
 - Each `Cited Case` string ("Re Suria Shaik Aziz [2023] 5 SLR 1272") goes
   through `citation_rules.detect` and `citation_linker.link_mention`.
   `cited_link_tier` records how it fared; only linked tiers fill
   `cited_judgment_id`.
-- Neither phase uses the linker's passage-based tie-breakers
-  (`break_tie_by_cues`, `break_tie_by_text`, `break_tie_by_pinpoint`): 4a
-  has no citing passage to give them, and 4b has one but does not call
-  them. A report citation that ties stays `tied` in both. Only the tier is
-  stored, not the tied candidates.
+- 4a has no citing passage, so a tie there stays `tied` (its court is
+  still kept when every tied candidate sits in one court:
+  `citation_linker.tied_court`). 4b puts a tie to the linker's
+  tie-breakers, cheapest first: `break_tie_by_cues` (the court or date the
+  passage names), `break_tie_by_pinpoint` and `break_tie_by_text` (both read
+  candidate judgments through `_candidate_readers`, i.e. their fragments).
+  When nothing links, 4b takes the cited court from the passage
+  (`citation_linker.court_named_in_passage`: "the Court of Appeal in ...";
+  "this court" is the citing court; "the court held" names none). Only the
+  tier is stored, not the tied candidates. In the 10-judgment trial this
+  cut rows without a weight from 43 to 36 of ~120; the text and pinpoint
+  breakers had little to read there (only the 10 judgments' fragments), so
+  expect more on the full database.
 - Ids are deterministic and inserts are `INSERT OR IGNORE`: a second run,
   or a run resumed after a crash, adds only what is missing.
 - A failure is reported (`import_failed`, `sg-legalcite import FAILED` in

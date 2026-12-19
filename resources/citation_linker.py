@@ -438,6 +438,43 @@ _TRIAL_AFTER_RE = re.compile(r"^[^.;]{0,60}?\b(?:affirmed|upheld|reversed) (?:on
 _DATE_RE = re.compile(r"\bon (\d{1,2}) (" + "|".join(_MONTHS) + r") (\d{4})\b")
 
 
+def court_named_in_passage(ctx: Context) -> str:
+    """The court the citing passage says made the cited decision, or "".
+
+    Reads the same phrases as ``break_tie_by_cues`` ("the Court of Appeal
+    in", "this court's decision in", "(...), the High Court held"). "This
+    court" and "our decision" mean the citing court. Used when no candidate
+    judgment is known at all, e.g. an SLR(R) report older than the catalogue.
+    """
+    before = ctx.text[max(0, ctx.name_start - 120) : ctx.name_start]
+    before = before[before.rfind(". ") + 1 :]
+    m = _COURT_BEFORE_RE.search(before) or _COURT_AFTER_RE.match(ctx.text[ctx.end : ctx.end + 120])
+    if not m:
+        return ""
+    p = m.group(1).lower()
+    if p.startswith("appellate division"):
+        return "SGHCA"
+    if p == "court of appeal":
+        return "SGCA"
+    if p == "high court":
+        return "SGHC"
+    if p.startswith("this") or p == "our":
+        return ctx.citing_court
+    return ""  # "(...), the court held": a court, but not which one
+
+
+def tied_court(catalog: Catalog, link: Link) -> str:
+    """The court every tied candidate shares, or "" when they differ.
+
+    A tie between two High Court decisions still says the cited case is a
+    High Court one, which is enough for its weight.
+    """
+    if link.tier != "tied" or not link.candidates:
+        return ""
+    courts = {j.court for j in _tied(catalog, link)}
+    return courts.pop() if len(courts) == 1 else ""
+
+
 def _tied(catalog: Catalog, link: Link) -> List[Judgment]:
     best = link.candidates[0][1]
     return [catalog.by_id[jid] for jid, s in link.candidates if s >= best - TIE_MARGIN]

@@ -338,3 +338,142 @@ class TestExtractJudgment:
             )
             ids.append([r["id"] for r in result.rows])
         assert ids[0] == ids[1]
+
+
+class TestCitedCourtFromPassage:
+    """Report citations that tie, or predate the catalogue, still get a court."""
+
+    ROWS = CATALOG_ROWS + [
+        # A trial and its appeal under one name: an SLR citation ties.
+        {
+            "id": "hc1",
+            "citation": "[2019] SGHC 50",
+            "case_name": "Alpha Pte Ltd v Beta Ltd",
+            "decision_date": "2019-06-01",
+            "court": "SGHC",
+        },
+        {
+            "id": "ca1",
+            "citation": "[2020] SGCA 5",
+            "case_name": "Alpha Pte Ltd v Beta Ltd",
+            "decision_date": "2020-01-10",
+            "court": "SGCA",
+        },
+        # Two High Court decisions under one name: a tie inside one court.
+        {
+            "id": "hc2",
+            "citation": "[2018] SGHC 7",
+            "case_name": "Gamma v Delta",
+            "decision_date": "2018-03-01",
+            "court": "SGHC",
+        },
+        {
+            "id": "hc3",
+            "citation": "[2018] SGHC 90",
+            "case_name": "Gamma v Delta",
+            "decision_date": "2018-09-01",
+            "court": "SGHC",
+        },
+    ]
+
+    def cited(self, text, **kw):
+        catalog = Catalog(self.ROWS)
+        found = principles.citing_paragraphs([frag(0, text)], catalog, CITING, **kw)
+        assert len(found) == 1
+        return found[0].resolved
+
+    def test_a_tie_is_settled_by_the_court_the_passage_names(self):
+        r = self.cited("As the Court of Appeal in Alpha Pte Ltd v Beta Ltd [2020] 1 SLR 5 held, x.")
+        assert (r.tier, r.judgment_id, r.court) == ("resolved", "ca1", "SGCA")
+
+    def test_a_tie_without_cues_stands(self):
+        r = self.cited("See Alpha Pte Ltd v Beta Ltd [2020] 1 SLR 5 at [3].")
+        assert (r.tier, r.judgment_id, r.court) == ("tied", None, "")
+
+    def test_a_tie_is_settled_by_the_later_candidates_text(self):
+        def texts_of(jid):
+            return (
+                ["The judge below in Alpha Pte Ltd v Beta Ltd [2020] 1 SLR 5 erred."]
+                if jid == "ca1"
+                else None
+            )
+
+        r = self.cited("See Alpha Pte Ltd v Beta Ltd [2020] 1 SLR 5.", texts_of=texts_of)
+        assert (r.tier, r.judgment_id, r.court) == ("resolved", "hc1", "SGHC")
+
+    def test_a_tie_is_settled_by_the_pinpoint(self):
+        def paragraphs_of(jid):
+            return {1: "a", 2: "b"} if jid == "hc1" else {n: "x" for n in range(1, 80)}
+
+        r = self.cited(
+            "See Alpha Pte Ltd v Beta Ltd [2020] 1 SLR 5 at [55].", paragraphs_of=paragraphs_of
+        )
+        assert (r.tier, r.judgment_id, r.court) == ("resolved", "ca1", "SGCA")
+
+    def test_a_tie_inside_one_court_gives_the_court(self):
+        r = self.cited("See Gamma v Delta [2019] 1 SLR 9.")
+        assert (r.tier, r.judgment_id, r.court) == ("tied", None, "SGHC")
+
+    def test_an_old_report_gets_the_court_the_passage_names(self):
+        r = self.cited("The Court of Appeal in Epsilon v Zeta [1995] 2 SLR(R) 100 held that x.")
+        assert (r.tier, r.court) == ("too_early", "SGCA")
+
+    def test_this_court_means_the_citing_court(self):
+        r = self.cited("This court's decision in Epsilon v Zeta [1995] 2 SLR(R) 100 is clear.")
+        assert r.court == "SGHC"
+
+    def test_the_court_held_names_no_court(self):
+        r = self.cited("In Epsilon v Zeta [1995] 2 SLR(R) 100, the court held that x.")
+        assert r.court == ""
+
+    def test_the_weight_follows(self):
+        catalog = Catalog(self.ROWS)
+        (c,) = principles.citing_paragraphs(
+            [frag(0, "The Court of Appeal in Epsilon v Zeta [1995] 2 SLR(R) 100 held x.")],
+            catalog,
+            CITING,
+        )
+        fields = {
+            "key_principle": "A principle of at least five words.",
+            "issue": "",
+            "issue_group": "",
+        }
+        row = principles.make_row(CITING, c, fields, None, "m", "NOW", make_id)
+        assert row["cited_court_level"] == "Singapore Court of Appeal"
+        assert row["precedential_weight"] == "Binding"
+
+
+class TestNameAndYear:
+    """SG-LegalCite mostly writes a cited case as "Name [year]", with no citation."""
+
+    ROWS = TestCitedCourtFromPassage.ROWS
+
+    def resolve(self, s, **kw):
+        return principles.resolve_cited_case(Catalog(self.ROWS), s, **kw)
+
+    def test_links_by_name_and_year(self):
+        r = self.resolve("Re Suria Shaik Aziz [2023]")
+        assert (r.tier, r.judgment_id, r.court, r.citation) == ("unique", "aaa", "SGHC", None)
+
+    def test_round_brackets(self):
+        r = self.resolve("UZN v UZM (2021)")
+        assert (r.judgment_id, r.court) == ("bbb", "SGCA")
+
+    def test_a_trial_and_appeal_tie(self):
+        r = self.resolve("Alpha Pte Ltd v Beta Ltd [2020]")
+        assert (r.tier, r.judgment_id, r.court) == ("tied", None, "")
+
+    def test_a_tie_inside_one_court_gives_the_court(self):
+        r = self.resolve("Gamma v Delta [2018]")
+        assert (r.tier, r.court) == ("tied", "SGHC")
+
+    def test_a_foreign_case_does_not_link(self):
+        r = self.resolve("Hospital Products Ltd v United States Surgical Corp [2023]")
+        assert r.judgment_id is None and r.court == ""
+
+    def test_before_the_catalogue(self):
+        assert self.resolve("Donoghue v Stevenson [1932]").tier == "too_early"
+
+    def test_no_year_is_not_guessed(self):
+        r = self.resolve("Chalmers v Payne (Unreported)")
+        assert (r.tier, r.judgment_id) == (None, None)

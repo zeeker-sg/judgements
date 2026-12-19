@@ -31,7 +31,19 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from citation_linker import Catalog, Link, cited_name_mentions, link_mention
+from citation_linker import (
+    Catalog,
+    Context,
+    Link,
+    break_tie_by_cues,
+    break_tie_by_pinpoint,
+    break_tie_by_text,
+    cited_name_mentions,
+    court_named_in_passage,
+    link_mention,
+    link_report,
+    tied_court,
+)
 from citation_rules import Mention, detect, detect_parts
 
 SOURCE = "zeeker-llm"
@@ -175,13 +187,46 @@ def resolve_cited_case(
     mentions = detect(cited_case)
     idxs = _sg_citations(mentions)
     if not idxs:
-        return Resolved()
+        return _resolved_by_name_year(catalog, cited_case, citing_id, citing_date)
     idxs.sort(key=lambda i: (mentions[i].kind != "sg_neutral", mentions[i].start))
     i = idxs[0]
     m = mentions[i]
     named = cited_name_mentions(mentions, cited_case).get(i)
     name = named.text if named else cited_case[: m.start].strip(" ,;:")
     return _resolved(catalog, m, name or None, citing_id, citing_date)
+
+
+# "Hospital Products Ltd v United States Surgical Corp [1984]": how 91% of
+# SG-LegalCite's cited cases are written (and "(1991)" for another 7.5%).
+_NAME_YEAR_RE = re.compile(r"^(?P<name>.*\S)\s*[\[(](?P<year>(?:19|20)\d{2})[\])]\s*$")
+
+
+def _resolved_by_name_year(
+    catalog: Catalog,
+    cited_case: str,
+    citing_id: Optional[str],
+    citing_date: Optional[str],
+) -> Resolved:
+    """Link a cited case written as a name and a year, with no citation.
+
+    The linker matches a report citation on the case name and the report
+    year alone (decisions of that year or the one before), so a bare year is
+    matched the same way and to the same threshold. A foreign case rarely
+    clears it: it would need a Singapore judgment of the same name in those
+    years. ``citation`` stays None: there is none to record.
+    """
+    m = _NAME_YEAR_RE.match((cited_case or "").strip())
+    if not m:
+        return Resolved()
+    link = link_report(catalog, m.group("name"), int(m.group("year")), citing_id, citing_date)
+    out = Resolved(tier=link.tier)
+    if link.linked:
+        out.judgment_id = link.target_id
+        target = catalog.by_id.get(link.target_id)
+        out.court = target.court if target else ""
+    else:
+        out.court = tied_court(catalog, link)
+    return out
 
 
 def _resolved(
@@ -192,15 +237,77 @@ def _resolved(
     citing_date: Optional[str],
 ) -> Resolved:
     link: Optional[Link] = link_mention(catalog, mention, name, citing_id, citing_date)
+    return _from_link(catalog, mention, link)
+
+
+def _from_link(
+    catalog: Catalog, mention: Mention, link: Optional[Link], court: str = ""
+) -> Resolved:
+    """A ``Resolved`` from a link, finding the cited court where it can.
+
+    The court comes from the linked judgment; failing that from a tie whose
+    candidates all sit in one court; failing that from the neutral citation;
+    failing that from ``court``, what the citing passage said.
+    """
     citation = mention.normalised or mention.text
     out = Resolved(citation=citation, tier=link.tier if link else None)
     if link is not None and link.linked:
         out.judgment_id = link.target_id
         target = catalog.by_id.get(link.target_id)
         out.court = target.court if target else ""
+    if not out.court and link is not None:
+        out.court = tied_court(catalog, link)
     if not out.court:
         out.court = court_from_citation(citation)
+    if not out.court:
+        out.court = court
     return out
+
+
+# What the tie-breakers may read of a candidate judgment: its strings
+# (paragraphs and footnotes) and its numbered paragraphs. None when its text
+# is not available; the tie then stands.
+TextsOf = Callable[[str], Optional[Sequence[str]]]
+ParagraphsOf = Callable[[str], Optional[dict]]
+
+
+def _resolved_in_passage(
+    catalog: Catalog,
+    mention: Mention,
+    named: Optional[Mention],
+    text: str,
+    citing: dict,
+    texts_of: Optional[TextsOf],
+    paragraphs_of: Optional[ParagraphsOf],
+) -> Resolved:
+    """Like ``_resolved``, but with the citing passage at hand.
+
+    A report citation that ties is put to the linker's tie-breakers, from
+    the cheapest: what the passage says about the court or the decision,
+    then the paragraph pinpointed ("at [55]"), then the later candidate's
+    own text. When nothing is linked, the court the passage names
+    ("the Court of Appeal in ...") still gives the cited court.
+    """
+    name = named.text if named else None
+    link = link_mention(
+        catalog, mention, name, citing.get("id"), citing.get("decision_date") or None
+    )
+    ctx = Context(
+        text=text,
+        name_start=named.start if named else mention.start,
+        end=mention.end,
+        case_name=name or "",
+        citing_court=citing.get("court") or "",
+    )
+    if link is not None and link.tier == "tied":
+        citation = mention.normalised or mention.text
+        link = break_tie_by_cues(catalog, link, ctx)
+        if link.tier == "tied" and paragraphs_of is not None:
+            link = break_tie_by_pinpoint(catalog, link, ctx, paragraphs_of)
+        if link.tier == "tied" and texts_of is not None and name:
+            link = break_tie_by_text(catalog, link, citation, name, texts_of)
+    named_court = "" if (link is not None and link.linked) else court_named_in_passage(ctx)
+    return _from_link(catalog, mention, link, named_court)
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +339,8 @@ def citing_paragraphs(
     context: int = 2,
     max_context_chars: int = 6000,
     limit: int = 40,
+    texts_of: Optional[TextsOf] = None,
+    paragraphs_of: Optional[ParagraphsOf] = None,
 ) -> List[CitedInParagraph]:
     """The Singapore cases a judgment cites, paragraph by paragraph.
 
@@ -257,12 +366,8 @@ def citing_paragraphs(
             if own and re.sub(r"\s+", "", citation) == own:
                 continue
             named = names.get(i)
-            resolved = _resolved(
-                catalog,
-                m,
-                named.text if named else None,
-                citing.get("id"),
-                citing.get("decision_date") or None,
+            resolved = _resolved_in_passage(
+                catalog, m, named, text, citing, texts_of, paragraphs_of
             )
             cited_case = f"{named.text} {citation}" if named else citation
             key = (fid, _case_key(cited_case, resolved))
@@ -516,6 +621,8 @@ def extract_judgment(
     make_id: Callable[..., str],
     context: int = 2,
     limit: int = 40,
+    texts_of: Optional[TextsOf] = None,
+    paragraphs_of: Optional[ParagraphsOf] = None,
 ) -> JudgmentResult:
     """All case–principle rows for one judgment.
 
@@ -525,7 +632,15 @@ def extract_judgment(
     An exception from ``call`` (the endpoint is down, the model timed out)
     propagates, so nothing at all is recorded for that attempt.
     """
-    cited = citing_paragraphs(fragments, catalog, citing, context=context, limit=limit)
+    cited = citing_paragraphs(
+        fragments,
+        catalog,
+        citing,
+        context=context,
+        limit=limit,
+        texts_of=texts_of,
+        paragraphs_of=paragraphs_of,
+    )
     if not cited:
         return JudgmentResult([], 0, 0, 0)
     rows: List[Dict[str, Any]] = []

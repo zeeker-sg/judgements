@@ -1410,6 +1410,15 @@ def _resolve_cited(
     return resolved
 
 
+_URL_COURT_RE = re.compile(r"/gd/s/\d{4}_(SG[A-Z]+)_\d+", re.I)
+
+
+def _court_from_url(url: str) -> str:
+    """Court code in an eLitigation judgment URL (``/gd/s/2021_SGHCA_12``)."""
+    m = _URL_COURT_RE.search(url or "")
+    return m.group(1).upper() if m else ""
+
+
 def _phase4_import_stats(**overrides: int) -> Dict[str, int]:
     stats = {"imported": 0, "import_skipped": 0, "import_linked": 0, "import_failed": 0}
     stats.update(overrides)
@@ -1443,7 +1452,7 @@ def _run_phase4_import(existing_table: Optional[Table]) -> Dict[str, int]:
         catalog = Catalog.from_db(db)
         by_url = {
             legalcite.normalise_url(row["source_url"]).lower(): row
-            for row in db.query("select id, source_url, decision_date from judgments")
+            for row in db.query("select id, source_url, decision_date, court from judgments")
         }
         memo: Dict[str, principles.Resolved] = {}
         citing_seen: set[str] = set()
@@ -1474,6 +1483,14 @@ def _run_phase4_import(existing_table: Optional[Table]) -> Dict[str, int]:
                     row["cited_citation"] = resolved.citation
                     row["cited_judgment_id"] = resolved.judgment_id
                     row["cited_link_tier"] = resolved.tier
+                    # The file has no cited-court or weight column; derive both
+                    # by the same rule as extracted rows, from the cited court
+                    # the linker found and the citing court.
+                    citing_court = (citing or {}).get("court") or _court_from_url(row["source_url"])
+                    row["cited_court_level"] = principles.COURT_LEVEL_NAMES.get(resolved.court)
+                    row["precedential_weight"] = principles.precedential_weight(
+                        resolved.court, citing_court
+                    )
                     linked += resolved.judgment_id is not None
                     batch.append(row)
                     if len(batch) >= LEGALCITE_BATCH_SIZE:
@@ -1567,6 +1584,51 @@ def _phase4_extract_stats(**overrides: int) -> Dict[str, int]:
     return stats
 
 
+def _candidate_readers(db):
+    """``(texts_of, paragraphs_of)`` over ``judgments_fragments``, for the linker's
+    tie-breakers. Each returns None for a judgment with no fragments, which
+    leaves a tie standing. A few hundred judgments are read per build at
+    most; the small cache covers a case cited many times in one judgment.
+    """
+    from functools import lru_cache
+
+    if FRAGMENTS_TABLE_NAME not in db.table_names():
+        return None, None
+
+    @lru_cache(maxsize=256)
+    def _rows(jid: str):
+        return tuple(
+            db.execute(
+                f"SELECT paragraph_number, content_text, footnote_text "
+                f"FROM {FRAGMENTS_TABLE_NAME} WHERE judgment_id = ? ORDER BY ordinal",
+                [jid],
+            ).fetchall()
+        )
+
+    def texts_of(jid: str):
+        rows = _rows(jid)
+        if not rows:
+            return None
+        out = []
+        for _n, text, notes in rows:
+            if text:
+                out.append(text)
+            if notes:
+                try:
+                    out.extend(str(x) for x in json.loads(notes))
+                except (ValueError, TypeError):
+                    out.append(str(notes))
+        return out
+
+    def paragraphs_of(jid: str):
+        rows = _rows(jid)
+        if not rows:
+            return None
+        return {n: text or "" for n, text, _notes in rows if n is not None}
+
+    return texts_of, paragraphs_of
+
+
 def _run_phase4_extract(existing_table: Optional[Table]) -> Dict[str, int]:
     """Extract case–principle rows for judgments the snapshot does not cover.
 
@@ -1629,6 +1691,8 @@ def _run_phase4_extract(existing_table: Optional[Table]) -> Dict[str, int]:
     def call(messages: List[Dict[str, str]]) -> str:
         return summarization._call_once(messages, model, client, max_tokens=600)
 
+    texts_of, paragraphs_of = _candidate_readers(db)
+
     rows_added = done = failed = quarantined = attempted = consecutive = 0
     for citing in candidates:
         if attempted >= PRINCIPLES_MAX_PER_RUN:
@@ -1663,6 +1727,8 @@ def _run_phase4_extract(existing_table: Optional[Table]) -> Dict[str, int]:
                 make_id=make_id,
                 context=PRINCIPLES_CONTEXT,
                 limit=PRINCIPLES_MAX_CITATIONS,
+                texts_of=texts_of,
+                paragraphs_of=paragraphs_of,
             )
             written = _replace_extracted_principles(db, jid, result.rows)
             if result.complete:
