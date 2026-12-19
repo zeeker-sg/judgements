@@ -89,45 +89,65 @@ PRINCIPLE_COLUMNS = {
 
 # Names follow SG-LegalCite's "Current Court Level" labels, with the two
 # courts it does not cover (the Appellate Division and the SICC) added.
+# Every court code eLitigation files judgments under (the codes in its URLs,
+# which are the codes in judgments.court).
 COURT_LEVEL_NAMES = {
+    # Supreme Court
     "SGCA": "Singapore Court of Appeal",
     "SGCAI": "Singapore Court of Appeal International",
     "SGHCA": "Singapore High Court Appellate Division",
+    "SGAD": "Singapore High Court Appellate Division",  # its code in early 2021
     "SGHC": "Singapore High Court",
     "SGHCI": "Singapore International Commercial Court",
     "SGHCF": "Singapore High Court Family Division",
     "SGHCR": "Singapore High Court Registrar",
+    # State Courts and Family Justice Courts
     "SGDC": "Singapore District Court",
     "SGMC": "Singapore Magistrates' Court",
+    "SGPHC": "Singapore Protection from Harassment Court",
     "SGFC": "Singapore Family Court",
     "SGYC": "Singapore Youth Court",
+    # Tribunals in the State Courts
+    "SGECT": "Singapore Employment Claims Tribunals",
+    "SGSCT": "Singapore Small Claims Tribunals",
+    "SGCDT": "Singapore Community Disputes Resolution Tribunals",
 }
 # Rank in the hierarchy. A registrar sits below a judge of the same court.
+# The State Courts, the Family Justice Courts below the High Court, and the
+# tribunals share the bottom level: none binds another, and the Supreme
+# Court binds them all.
 _COURT_RANK = {
     "SGCA": 4,
     "SGCAI": 4,
     "SGHCA": 3,
+    "SGAD": 3,
     "SGHC": 2,
     "SGHCI": 2,
     "SGHCF": 2,
     "SGHCR": 1,
     "SGDC": 0,
     "SGMC": 0,
+    "SGPHC": 0,
     "SGFC": 0,
     "SGYC": 0,
+    "SGECT": 0,
+    "SGSCT": 0,
+    "SGCDT": 0,
 }
-_NEUTRAL_COURT_RE = re.compile(r"\[\d{4}\]\s*(SG[A-Z]+)(\(I\))?\s*\d+")
+_NEUTRAL_COURT_RE = re.compile(r"\[\d{4}\]\s*(SG[A-Z]+)(?:\s*\(([A-Z])\))?\s*\d+")
 
 
 def court_from_citation(citation: str) -> str:
     """Court code of a Singapore neutral citation, "" for anything else.
 
-    ``[2022] SGHC(I) 4`` is the SICC, which eLitigation files as SGHCI.
+    A bracketed letter is folded in as eLitigation files it: ``[2022]
+    SGHC(I) 4`` is the SICC (SGHCI), ``[2023] SGHC(A) 32`` the Appellate
+    Division (SGHCA), ``[2020] SGCA(I) 2`` SGCAI.
     """
     m = _NEUTRAL_COURT_RE.search(citation or "")
     if not m:
         return ""
-    return m.group(1) + ("I" if m.group(2) else "")
+    return m.group(1) + (m.group(2) or "")
 
 
 def precedential_weight(cited_court: str, citing_court: str) -> Optional[str]:

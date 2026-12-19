@@ -176,12 +176,14 @@ PRINCIPLES_MAX_PER_RUN = int(os.environ.get("JUDGMENTS_PRINCIPLES_MAX_PER_RUN", 
 # 2025, so the default extends it forward; set to "" to also fill the
 # judgments inside that span which the snapshot left out.
 PRINCIPLES_SINCE = os.environ.get("JUDGMENTS_PRINCIPLES_SINCE", "2026-01-01").strip()
-# Supreme Court only, as in the benchmark, plus the Appellate Division.
+# Every court eLitigation publishes: the Supreme Court (as in the benchmark),
+# the State Courts, the Family Justice Courts and the State Courts tribunals.
+DEFAULT_PRINCIPLES_COURTS = (
+    "SGCA,SGCAI,SGHCA,SGAD,SGHC,SGHCI,SGHCF,SGHCR," "SGDC,SGMC,SGPHC,SGFC,SGYC,SGECT,SGSCT,SGCDT"
+)
 PRINCIPLES_COURTS = [
     c.strip().upper()
-    for c in os.environ.get(
-        "JUDGMENTS_PRINCIPLES_COURTS", "SGCA,SGCAI,SGHCA,SGHC,SGHCF,SGHCR"
-    ).split(",")
+    for c in os.environ.get("JUDGMENTS_PRINCIPLES_COURTS", DEFAULT_PRINCIPLES_COURTS).split(",")
     if c.strip()
 ]
 PRINCIPLES_MAX_CITATIONS = int(os.environ.get("JUDGMENTS_PRINCIPLES_MAX_CITATIONS", "40"))

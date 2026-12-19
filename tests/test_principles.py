@@ -477,3 +477,66 @@ class TestNameAndYear:
     def test_no_year_is_not_guessed(self):
         r = self.resolve("Chalmers v Payne (Unreported)")
         assert (r.tier, r.judgment_id) == (None, None)
+
+
+class TestEveryCourt:
+    # The codes in judgments.court on data.zeeker.sg, December 2026.
+    CODES = [
+        "SGCA",
+        "SGCAI",
+        "SGHCA",
+        "SGAD",
+        "SGHC",
+        "SGHCI",
+        "SGHCF",
+        "SGHCR",
+        "SGDC",
+        "SGMC",
+        "SGPHC",
+        "SGFC",
+        "SGYC",
+        "SGECT",
+        "SGSCT",
+        "SGCDT",
+    ]
+
+    def test_every_code_has_a_name_and_a_rank(self):
+        for code in self.CODES:
+            assert principles.COURT_LEVEL_NAMES.get(code), code
+            assert principles.precedential_weight(code, code) == "Comity", code
+
+    @pytest.mark.parametrize(
+        "citation, court",
+        [
+            ("[2023] SGHC(A) 32", "SGHCA"),
+            ("[2022] SGHC(I) 4", "SGHCI"),
+            ("[2020] SGCA(I) 2", "SGCAI"),
+            ("[2024] SGDC 12", "SGDC"),
+            ("[2026] SGECT 9", "SGECT"),
+            ("[2026] SGSCT 31", "SGSCT"),
+            ("[2026] SGPHC 2", "SGPHC"),
+        ],
+    )
+    def test_neutral_citations(self, citation, court):
+        assert principles.court_from_citation(citation) == court
+
+    @pytest.mark.parametrize(
+        "cited, citing, weight",
+        [
+            ("SGHC", "SGDC", "Binding"),
+            ("SGCA", "SGECT", "Binding"),
+            ("SGHCA", "SGMC", "Binding"),
+            ("SGDC", "SGSCT", "Comity"),
+            ("SGMC", "SGPHC", "Comity"),
+            ("SGDC", "SGHC", "Persuasive"),
+            ("SGAD", "SGHC", "Binding"),
+        ],
+    )
+    def test_weights_for_the_lower_courts(self, cited, citing, weight):
+        assert principles.precedential_weight(cited, citing) == weight
+
+
+def test_extraction_scope_covers_every_court():
+    from resources import judgments
+
+    assert set(TestEveryCourt.CODES) <= set(judgments.DEFAULT_PRINCIPLES_COURTS.split(","))

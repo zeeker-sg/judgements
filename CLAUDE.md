@@ -453,7 +453,10 @@ model-written.
 
 **4b, extraction (`principles.py`, `_run_phase4_extract`).**
 - Scope: `has_content = 1`, court in `JUDGMENTS_PRINCIPLES_COURTS`
-  (Supreme Court), `decision_date >= JUDGMENTS_PRINCIPLES_SINCE`
+  (every court eLitigation publishes, since 2026-12-19: the benchmark
+  covers only the Supreme Court, so State Courts, Family Justice Courts and
+  tribunal decisions get principles only from 4b), `decision_date >=
+  JUDGMENTS_PRINCIPLES_SINCE`
   (default `2026-01-01`), not already covered by an imported row, and
   `principles_extracted_at IS NULL`. Newest first.
 - Detection and linking are rule-based (`citation_rules`,
@@ -560,7 +563,7 @@ vars (handy for smoke tests — no code edits required):
 | `JUDGMENTS_PRINCIPLES_ENABLED` | `1` | Phase 4b: set to `0` to skip extraction. Skips anyway when `LLM_BASE_URL` is unset. |
 | `JUDGMENTS_PRINCIPLES_MAX_PER_RUN` | `5` | Phase 4b: judgments per build. Each costs up to `MAX_CITATIONS` + 1 LLM calls. |
 | `JUDGMENTS_PRINCIPLES_SINCE` | `2026-01-01` | Phase 4b: earliest decision date in scope. Empty = also fill gaps inside 2000 to 2025. |
-| `JUDGMENTS_PRINCIPLES_COURTS` | `SGCA,SGCAI,SGHCA,SGHC,SGHCF,SGHCR` | Phase 4b: citing courts in scope. |
+| `JUDGMENTS_PRINCIPLES_COURTS` | every court eLitigation publishes (16 codes: Supreme Court, State Courts, Family Justice Courts, tribunals) | Phase 4b: citing courts in scope. |
 | `JUDGMENTS_PRINCIPLES_MAX_CITATIONS` | `40` | Phase 4b: cap on (citing fragment, cited case) pairs per judgment. |
 | `JUDGMENTS_PRINCIPLES_CONTEXT` | `2` | Phase 4b: fragments of context either side of the citing fragment. |
 | `JUDGMENTS_PRINCIPLES_MAX_RETRIES` | `3` | Phase 4b: failed builds before a judgment is quarantined. |

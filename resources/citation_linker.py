@@ -63,7 +63,7 @@ TIE_MARGIN = 0.1
 CLOSENESS_MARGIN = 0.15
 
 # Court of Appeal, its international bench, and the Appellate Division.
-APPELLATE_COURTS = {"SGCA", "SGCAI", "SGHCA"}
+APPELLATE_COURTS = {"SGCA", "SGCAI", "SGHCA", "SGAD"}
 APPEALS_RE = re.compile(r"\b(?:another|other)\s+appeals?\b", re.IGNORECASE)
 
 LINKED_TIERS = {"exact", "unique", "resolved"}

@@ -121,6 +121,9 @@ def importing(tmp_path, monkeypatch):
     monkeypatch.setattr(judgments, "LEGALCITE_MAX_ROWS", 0)
 
 
+SUPREME_COURT = ["SGCA", "SGCAI", "SGHCA", "SGHC", "SGHCF", "SGHCR"]
+
+
 @pytest.fixture
 def llm(monkeypatch):
     """A configured LLM whose replies the test controls."""
@@ -144,6 +147,10 @@ def llm(monkeypatch):
     monkeypatch.setattr(judgments, "PRINCIPLES_ENABLED", True)
     monkeypatch.setattr(judgments, "PRINCIPLES_SINCE", "2026-01-01")
     monkeypatch.setattr(judgments, "PRINCIPLES_MAX_PER_RUN", 5)
+    # These tests fix the scope to the Supreme Court, so that NEW_DC stands
+    # for an out-of-scope judgment; the default scope is every court
+    # (test_default_scope_includes_the_state_courts).
+    monkeypatch.setattr(judgments, "PRINCIPLES_COURTS", SUPREME_COURT)
     state["calls"] = calls
     return state
 
@@ -257,10 +264,20 @@ class TestExtract:
         )
         assert judgments._run_phase4_extract(table)["principles"] == 2
 
-    def test_scope_is_supreme_court_since_the_cutoff(self, table, llm):
+    def test_scope_is_the_courts_and_the_cutoff(self, table, llm):
         judgments._run_phase4_extract(table)
         untouched = table.rows_where("id in (?, ?)", [NEW_DC["id"], ARIFFIN["id"]])
         assert all(r["principles_extracted_at"] is None for r in untouched)
+
+    def test_default_scope_includes_the_state_courts(self, table, llm, monkeypatch):
+        default = judgments.DEFAULT_PRINCIPLES_COURTS.split(",")
+        monkeypatch.setattr(judgments, "PRINCIPLES_COURTS", default)
+        assert "SGDC" in default
+        judgments._run_phase4_extract(table)
+        (dc,) = table.rows_where("id = ?", [NEW_DC["id"]])
+        assert dc["principles_extracted_at"] is not None
+        uzn = [r for r in rows(table) if r["judgment_id"] == NEW_DC["id"]]
+        assert uzn and uzn[0]["precedential_weight"] == "Binding"
 
     def test_since_can_be_widened(self, table, llm, monkeypatch):
         monkeypatch.setattr(judgments, "PRINCIPLES_SINCE", "")
