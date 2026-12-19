@@ -381,6 +381,18 @@ reading. Change the wording in the module and in `zeeker.toml` together.
 `_ensure_principles_table` adds the column to an older table and fills it
 by source. The text costs about 22 MB across 100,884 imported rows.
 
+**`key_principle` is protected text.** It is searchable but never served,
+like `content_text`. A check in December 2026 compared each principle with
+the passage it came from: in a 1% sample of the benchmark (1,027 rows) the
+median principle was 85% copied word for word and 86% were more than half
+copied; in a 10-judgment trial of 4b (117 rows, `qwen4:35b-a3b`) the median
+was 23% and 16% were more than half copied. Copied judgment text is the
+Government of Singapore's, whatever the dataset's CC BY 4.0 licence says, so
+the column is treated like judgment text. Protection lives outside this
+repo (see "Going live" below); do not copy the principle into any other
+column, and keep `caution`, `issue`, `issue_group` and `facts` short and
+model-written.
+
 **4a, the import (`legalcite.py`, `_run_phase4_import`).**
 - One-off. Runs only when the build is started with
   `JUDGMENTS_LEGALCITE_IMPORT=1`; a normal build never touches it.
@@ -463,6 +475,23 @@ by source. The text costs about 22 MB across 100,884 imported rows.
 scripts) and by bare name inside a build, where zeeker puts `resources/`
 itself on the path. Tests that patch `summarization` for Phase 4 must
 patch `judgments.summarization`, the module object `judgments` holds.
+
+### Going live: Phase 4 (outside this repo)
+1. **zeeker-sg/datasette `metadata.json`**: under
+   `plugins.strip-columns.tables."zeeker-judgements"` add
+   `"citation_principles": ["key_principle"]`. The plugin then strips the
+   column from JSON, refuses CSV for the table and blocks the
+   `citation_principles_fts*` tables.
+2. **zeeker-sg/mcp `src/mcp_zeeker/config.py`**: add `"key_principle"` to
+   `HEAVY_COLUMNS`, a `LIGHT_COLUMNS["zeeker-judgements.citation_principles"]`
+   list without it, and a `CONTENT_POLICIES[("zeeker-judgements",
+   "citation_principles")]` entry with `redistribution: "process-only"`
+   (Crown Copyright, as for `judgments`).
+3. Deploy both **before** the first build that writes `citation_principles`
+   reaches S3.
+4. Then the one-off import: `JUDGMENTS_LEGALCITE_IMPORT=1 uv run zeeker build
+   judgments --setup-fts`. Extraction (4b) is on by default (decided
+   2026-12-19 after the 10-judgment trial) and needs `LLM_BASE_URL`.
 
 ### Environment variables
 Phase 1 + 2 need **none** for correctness — both are public-HTML crawls
