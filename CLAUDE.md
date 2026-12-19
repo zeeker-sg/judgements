@@ -370,6 +370,17 @@ how court level or precedential weight were assigned, and the published
 file carries neither for the cited case (see 4a). The table
 description in `zeeker.toml` carries the scores; keep them there.
 
+**Every row carries a `caution`.** `legalcite.CAUTION` on imported rows,
+`principles.CAUTION` on extracted ones: one sentence saying the principle is
+unverified model output, so it is seen wherever a row is shown, not only in
+the table description. The imported wording quotes Zeeker's own check: a
+lawyer read the citing passage for 44 randomly sampled benchmark pairs
+(December 2026; the Ellf pilot) and found 20 fully supported, 10 partly,
+12 not, 2 unclear, and gave the same answer to 15 of 20 pairs on a second
+reading. Change the wording in the module and in `zeeker.toml` together.
+`_ensure_principles_table` adds the column to an older table and fills it
+by source. The text costs about 22 MB across 100,884 imported rows.
+
 **4a, the import (`legalcite.py`, `_run_phase4_import`).**
 - One-off. Runs only when the build is started with
   `JUDGMENTS_LEGALCITE_IMPORT=1`; a normal build never touches it.

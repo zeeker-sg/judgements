@@ -35,6 +35,14 @@ from citation_linker import Catalog, Link, cited_name_mentions, link_mention
 from citation_rules import Mention, detect, detect_parts
 
 SOURCE = "zeeker-llm"
+
+# Shown on every row, because a principle reads as settled law and none of
+# these has been checked. One sentence per source; the evidence behind the
+# SG-LegalCite wording is in zeeker.toml's table description.
+CAUTION = (
+    "Unverified: extracted by Zeeker's language model from the citing judgment "
+    "and not checked by a lawyer. Read the judgment before relying on it."
+)
 EXTRACTOR_VERSION = "principles-1"
 TABLE_NAME = "citation_principles"
 
@@ -50,6 +58,7 @@ PRINCIPLE_COLUMNS = {
     "cited_judgment_id": str,
     "cited_link_tier": str,
     "key_principle": str,
+    "caution": str,
     "issue": str,
     "issue_group": str,
     "facts": str,
@@ -469,6 +478,7 @@ def make_row(
         "cited_judgment_id": r.judgment_id,
         "cited_link_tier": r.tier,
         "key_principle": fields["key_principle"],
+        "caution": CAUTION,
         "issue": fields["issue"] or None,
         "issue_group": fields["issue_group"] or None,
         "facts": facts,

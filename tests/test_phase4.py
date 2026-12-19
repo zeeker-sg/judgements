@@ -416,3 +416,36 @@ def test_table_schema_and_indexes(table):
     assert {("judgment_id",), ("cited_judgment_id",), ("source",)} <= indexed
     row = legalcite.map_row(record(), "NOW")
     assert set(row) == set(principles.PRINCIPLE_COLUMNS)
+
+
+class TestCaution:
+    """Every row carries a visible warning, whichever writer made it."""
+
+    def test_imported_rows_carry_the_legalcite_warning(self, table, importing):
+        judgments._run_phase4_import(table)
+        got = {r["caution"] for r in rows(table)}
+        assert got == {legalcite.CAUTION}
+        assert "44 sample rows" in legalcite.CAUTION
+
+    def test_extracted_rows_carry_the_zeeker_warning(self, table, llm):
+        judgments._run_phase4_extract(table)
+        extracted = [r for r in rows(table) if r["source"] == principles.SOURCE]
+        assert extracted and {r["caution"] for r in extracted} == {principles.CAUTION}
+
+    def test_a_table_made_before_the_column_is_upgraded(self, table):
+        db = table.db
+        old_columns = {k: v for k, v in principles.PRINCIPLE_COLUMNS.items() if k != "caution"}
+        db["citation_principles"].create(old_columns, pk="id")
+        base = {k: None for k in old_columns}
+        db["citation_principles"].insert_all(
+            [
+                {**base, "id": "a", "source": legalcite.SOURCE},
+                {**base, "id": "b", "source": principles.SOURCE},
+            ]
+        )
+        judgments._ensure_principles_table(db)
+        got = {r["id"]: r["caution"] for r in db["citation_principles"].rows}
+        assert got == {"a": legalcite.CAUTION, "b": principles.CAUTION}
+        # Running it again changes nothing.
+        judgments._ensure_principles_table(db)
+        assert {r["id"]: r["caution"] for r in db["citation_principles"].rows} == got

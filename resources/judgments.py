@@ -1290,6 +1290,17 @@ def _ensure_principles_table(db) -> Table:
     name = principles.TABLE_NAME
     if name not in db.table_names():
         db[name].create(principles.PRINCIPLE_COLUMNS, pk="id")
+    elif "caution" not in db[name].columns_dict:
+        # Tables made before the caution column: add it and fill it per source.
+        db[name].add_column("caution", str)
+        for source, text in (
+            (legalcite.SOURCE, legalcite.CAUTION),
+            (principles.SOURCE, principles.CAUTION),
+        ):
+            db.execute(
+                f"UPDATE {name} SET caution = ? WHERE caution IS NULL AND source = ?",
+                [text, source],
+            )
     for column in ("judgment_id", "cited_judgment_id", "source"):
         db.execute(f"CREATE INDEX IF NOT EXISTS idx_{name}_{column} ON {name}({column})")
     return db[name]

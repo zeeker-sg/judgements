@@ -45,6 +45,16 @@ DATASET_URL = (
     "https://huggingface.co/datasets/ShannonLeeYuehErn/SG-LegalCite/resolve/main/" + DATASET_FILE
 )
 DATASET_MODEL = "DeepSeek-V3 (SG-LegalCite pipeline)"
+
+# Shown on every imported row. The figures are from a lawyer's check of 44
+# randomly sampled pairs (December 2026): 20 fully supported by the citing
+# passage, 10 partly, 12 not, 2 unclear. Change the wording here and in
+# zeeker.toml together.
+CAUTION = (
+    "Unverified research data: written by a language model for the SG-LegalCite "
+    "dataset. In a lawyer's check of 44 sample rows, fewer than half were fully "
+    "supported by the judgment. Read the judgment before relying on it."
+)
 ATTRIBUTION = (
     "SG-LegalCite (Lee, Feng, Du, Lee and Sun, AACL-IJCNLP 2026), CC BY 4.0, "
     "https://github.com/ShannonLeeYuehErn/SG-LegalCite"
@@ -162,6 +172,7 @@ def map_row(raw: Dict[str, Any], created_at: str) -> Optional[Dict[str, Any]]:
         "cited_judgment_id": None,
         "cited_link_tier": None,
         "key_principle": principle,
+        "caution": CAUTION,
         "issue": issue or None,
         "issue_group": fix_text(raw.get(COL_ISSUE_GROUP)) or None,
         "facts": fix_text(raw.get(COL_FACTS)) or None,
