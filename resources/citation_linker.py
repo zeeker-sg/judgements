@@ -40,9 +40,15 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
-from resources.citation_rules import CITATION_RE, Mention, _citation_kind, _normalise_citation
+try:
+    from resources.citation_rules import CITATION_RE, Mention, _citation_kind, _normalise_citation
+except ModuleNotFoundError:
+    # zeeker build puts resources/ itself on sys.path, not the project root,
+    # so inside a build the sibling module is importable only by its bare name.
+    from citation_rules import CITATION_RE, Mention, _citation_kind, _normalise_citation
 
 LINKER_VERSION = "link-1"
 
@@ -57,7 +63,7 @@ TIE_MARGIN = 0.1
 CLOSENESS_MARGIN = 0.15
 
 # Court of Appeal, its international bench, and the Appellate Division.
-APPELLATE_COURTS = {"SGCA", "SGCAI", "SGHCA"}
+APPELLATE_COURTS = {"SGCA", "SGCAI", "SGHCA", "SGAD"}
 APPEALS_RE = re.compile(r"\b(?:another|other)\s+appeals?\b", re.IGNORECASE)
 
 LINKED_TIERS = {"exact", "unique", "resolved"}
@@ -130,8 +136,12 @@ _FILLER = {
 _V_RE = re.compile(r"\s+v\.?\s+", re.IGNORECASE)
 
 
+@lru_cache(maxsize=65536)
 def name_tokens(name: str) -> frozenset:
     """Distinctive lower-case words of a case name, or one side of it.
+
+    Cached: linking the SG-LegalCite import scores each cited name against
+    every catalog name of two years, and the same names recur throughout.
 
     "PP" becomes "public prosecutor"; dotted abbreviations close up
     ("S.R.L." → "srl", "Pte. Ltd." → "pte ltd"); possessives and
@@ -146,6 +156,7 @@ def name_tokens(name: str) -> frozenset:
     return frozenset(w for w in n.split() if len(w) > 1 and w not in _FILLER)
 
 
+@lru_cache(maxsize=65536)
 def name_sides(name: str) -> Tuple[frozenset, ...]:
     """Tokens of each party side: two for "A v B", one for "Re A" or a ship."""
     return tuple(name_tokens(part) for part in _V_RE.split(name, maxsplit=1))
@@ -425,6 +436,43 @@ _COURT_AFTER_RE = re.compile(
 # The cited decision was the one appealed from.
 _TRIAL_AFTER_RE = re.compile(r"^[^.;]{0,60}?\b(?:affirmed|upheld|reversed) (?:on appeal|in)\b")
 _DATE_RE = re.compile(r"\bon (\d{1,2}) (" + "|".join(_MONTHS) + r") (\d{4})\b")
+
+
+def court_named_in_passage(ctx: Context) -> str:
+    """The court the citing passage says made the cited decision, or "".
+
+    Reads the same phrases as ``break_tie_by_cues`` ("the Court of Appeal
+    in", "this court's decision in", "(...), the High Court held"). "This
+    court" and "our decision" mean the citing court. Used when no candidate
+    judgment is known at all, e.g. an SLR(R) report older than the catalogue.
+    """
+    before = ctx.text[max(0, ctx.name_start - 120) : ctx.name_start]
+    before = before[before.rfind(". ") + 1 :]
+    m = _COURT_BEFORE_RE.search(before) or _COURT_AFTER_RE.match(ctx.text[ctx.end : ctx.end + 120])
+    if not m:
+        return ""
+    p = m.group(1).lower()
+    if p.startswith("appellate division"):
+        return "SGHCA"
+    if p == "court of appeal":
+        return "SGCA"
+    if p == "high court":
+        return "SGHC"
+    if p.startswith("this") or p == "our":
+        return ctx.citing_court
+    return ""  # "(...), the court held": a court, but not which one
+
+
+def tied_court(catalog: Catalog, link: Link) -> str:
+    """The court every tied candidate shares, or "" when they differ.
+
+    A tie between two High Court decisions still says the cited case is a
+    High Court one, which is enough for its weight.
+    """
+    if link.tier != "tied" or not link.candidates:
+        return ""
+    courts = {j.court for j in _tied(catalog, link)}
+    return courts.pop() if len(courts) == 1 else ""
 
 
 def _tied(catalog: Catalog, link: Link) -> List[Judgment]:

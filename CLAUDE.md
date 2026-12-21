@@ -85,6 +85,14 @@ When implementing resources that need external libraries:
 - **Type:** Main table + `judgments_fragments` for paragraph-level search (populated by Phase 2)
 - **Schema:** see `zeeker.toml` `[resource.judgments.columns]` and `[resource.judgments_fragments.columns]`
 
+### `citation_principles` Resource
+- **Description:** What each cited case is cited for: one row per citing judgment, cited Singapore case and legal principle
+- **File:** `resources/citation_principles.py` is a stub. Rows are written by Phase 4 in `resources/judgments.py`, using `legalcite.py` (import) and `principles.py` (extraction)
+- **Facets:** source, precedential_weight, cited_court_level, cited_link_tier
+- **FTS:** cited_case, key_principle, issue, issue_group
+- **Type:** Flat table keyed to `judgments` by `judgment_id` (citing) and `cited_judgment_id` (cited, when linked)
+- **Schema:** see `zeeker.toml` `[resource.citation_principles.columns]`
+
 ## Project-Specific Notes
 
 ### Data Source
@@ -121,6 +129,12 @@ When implementing resources that need external libraries:
   `zeeker build judgments` drains all three backlogs on a single pass.
   Skips gracefully when `LLM_BASE_URL` is unset (local-first — no cloud
   dependency required). Default cap is 50 docs per build; see "Phase 3
+  implementation notes" below.
+- **Phase 4 (DONE):** Citation principles — fills `citation_principles`.
+  4a imports the SG-LegalCite benchmark once, on request
+  (`JUDGMENTS_LEGALCITE_IMPORT=1`); 4b extracts the same fields with the
+  LLM for judgments the benchmark does not cover, a few per build. Runs in
+  the same `fetch_data()` invocation, after Phase 3. See "Phase 4
   implementation notes" below.
 - **Deployment (deferred):** No S3 workflow wired up yet. The
   auto-generated `.github/workflows/deploy.yml` is inert until secrets are
@@ -334,6 +348,173 @@ failure tracking, disk cache for crash recovery. The deltas worth knowing:
    means a flaky Phase 2 source doesn't break summarisation and vice
    versa.
 
+### Phase 4 implementation notes
+
+**What the table is.** SG-LegalCite (Lee, Feng, Du, Lee and Sun,
+AACL-IJCNLP 2026; CC BY 4.0) pairs each Singapore case a Supreme Court
+judgment cites with the principle it is cited for, the issue and the issue
+group: 100,890 pairs from 8,523 judgments, 2000 to 2025. Its
+`Judgment_URL` column is the eLitigation URL that `judgments.id` is hashed from, so it joins to
+`judgments` exactly. It is a frozen research snapshot with no update plan,
+which is why there are two writers.
+
+**How far to trust the benchmark rows.** The paper (arXiv 2605.21057,
+section 6) lists as a limitation that the summaries and principles are LLM
+output with only partial expert validation. Three experts rated 131 pairs
+from 15 judgments on a 5-point scale: 3.22 for the key principle, 3.93 for
+the issue, 4.28 for the issue group, ICC(2,k) 0.54. There is no error or
+hallucination analysis and no miss rate for citation detection, which
+works from italicised HTML checked against Singapore and common foreign
+citation patterns, so some rows cite foreign cases. The paper does not say
+how court level or precedential weight were assigned, and the published
+file carries neither for the cited case (see 4a). The table
+description in `zeeker.toml` carries the scores; keep them there.
+
+**Every row carries a `caution`.** `legalcite.CAUTION` on imported rows,
+`principles.CAUTION` on extracted ones: one sentence saying the principle is
+unverified model output, so it is seen wherever a row is shown, not only in
+the table description. The imported wording quotes Zeeker's own check: a
+lawyer read the citing passage for 44 randomly sampled benchmark pairs
+(December 2026; the Ellf pilot) and found 20 fully supported, 10 partly,
+12 not, 2 unclear, and gave the same answer to 15 of 20 pairs on a second
+reading. Change the wording in the module and in `zeeker.toml` together.
+`_ensure_principles_table` adds the column to an older table and fills it
+by source. The text costs about 22 MB across 100,884 imported rows.
+
+**`key_principle` is protected text.** It is searchable but never served,
+like `content_text`. A check in December 2026 compared each principle with
+the passage it came from: in a 1% sample of the benchmark (1,027 rows) the
+median principle was 85% copied word for word and 86% were more than half
+copied; in a 10-judgment trial of 4b (117 rows, `qwen4:35b-a3b`) the median
+was 23% and 16% were more than half copied. Copied judgment text is the
+Government of Singapore's, whatever the dataset's CC BY 4.0 licence says, so
+the column is treated like judgment text. Protection lives outside this
+repo (see "Going live" below); do not copy the principle into any other
+column, and keep `caution`, `issue`, `issue_group` and `facts` short and
+model-written.
+
+**4a, the import (`legalcite.py`, `_run_phase4_import`).**
+- One-off. Runs only when the build is started with
+  `JUDGMENTS_LEGALCITE_IMPORT=1`; a normal build never touches it.
+- Source is `JUDGMENTS_LEGALCITE_CSV`, a local path or URL. The default is
+  the dataset's own 764 MB CSV on Hugging Face, downloaded once into
+  `.cache/legalcite/` and reused on a re-run.
+- The CSV is streamed record by record; peak memory is about 100 MB.
+- **The `Paragraph` column is never imported.** It is the citing paragraph
+  plus five paragraphs either side, i.e. judgment text, which this
+  catalogue does not distribute. Do not add it back.
+- **The published file's headers are not the README's.**
+  `COMBINED_ALL_CASES_FINAL_V2.csv` (checked 2026-12-13) has
+  `Judgment_URL`, `Judgment_Reference`, `Year`, `Court_Type`,
+  `Case_Number`, `Case Name`, `Current Court Level`, `Fact_Query`,
+  `Cited Case`, `Paragraph`, `Key Principles Illustrated`, `Issue`,
+  `Issue Group`. `legalcite.COLUMN_ALIASES` maps the first two and
+  `Fact_Query` onto the README names. There is no cited-court or weight
+  column; both are derived as for extracted rows (`principles.
+  COURT_LEVEL_NAMES`, `principles.precedential_weight`) from the court the
+  linker finds and the citing court (`_court_from_url` when the citing
+  judgment is not in the catalog). `Current Court Level` is the *citing*
+  court's level: do not map it to `cited_court_level`. About 49 records
+  have a sentence rather than a case in `Cited Case`; they import unlinked.
+- **`Cited Case` is mostly a name and a year, not a citation.** 91% read
+  "Took Leng How v PP [2006]", 7.5% "Name (1991)", about 100 rows carry a
+  real citation. `principles._resolved_by_name_year` links these with
+  `citation_linker.link_report`, which matches on name and year only (the
+  same test a report citation gets). A December 2026 run over a 20% sample
+  against the 10,996-judgment catalogue: 33% linked (32% unique, 1%
+  resolved), 37% `too_early` (decided before 2000), 11% `none` (mostly
+  foreign), 10% `tied`; 37% got a weight. 25 sampled links were all the
+  right case by name; a name and year cannot always tell a trial from its
+  appeal, which is why ties stay ties.
+- The dataset's README loads the file as latin-1. `legalcite.fix_text`
+  repairs each cell whether the bytes were UTF-8 or Windows-1252.
+- Each `Cited Case` string ("Re Suria Shaik Aziz [2023] 5 SLR 1272") goes
+  through `citation_rules.detect` and `citation_linker.link_mention`.
+  `cited_link_tier` records how it fared; only linked tiers fill
+  `cited_judgment_id`.
+- 4a has no citing passage, so a tie there stays `tied` (its court is
+  still kept when every tied candidate sits in one court:
+  `citation_linker.tied_court`). 4b puts a tie to the linker's
+  tie-breakers, cheapest first: `break_tie_by_cues` (the court or date the
+  passage names), `break_tie_by_pinpoint` and `break_tie_by_text` (both read
+  candidate judgments through `_candidate_readers`, i.e. their fragments).
+  When nothing links, 4b takes the cited court from the passage
+  (`citation_linker.court_named_in_passage`: "the Court of Appeal in ...";
+  "this court" is the citing court; "the court held" names none). Only the
+  tier is stored, not the tied candidates. In the 10-judgment trial this
+  cut rows without a weight from 43 to 36 of ~120; the text and pinpoint
+  breakers had little to read there (only the 10 judgments' fragments), so
+  expect more on the full database.
+- Ids are deterministic and inserts are `INSERT OR IGNORE`: a second run,
+  or a run resumed after a crash, adds only what is missing.
+- A failure is reported (`import_failed`, `sg-legalcite import FAILED` in
+  the notes) rather than raised, so the build still returns the judgments
+  Phase 1 discovered.
+
+**4b, extraction (`principles.py`, `_run_phase4_extract`).**
+- Scope: `has_content = 1`, court in `JUDGMENTS_PRINCIPLES_COURTS`
+  (every court eLitigation publishes, since 2026-12-19: the benchmark
+  covers only the Supreme Court, so State Courts, Family Justice Courts and
+  tribunal decisions get principles only from 4b), `decision_date >=
+  JUDGMENTS_PRINCIPLES_SINCE`
+  (default `2026-01-01`), not already covered by an imported row, and
+  `principles_extracted_at IS NULL`. Newest first.
+- Detection and linking are rule-based (`citation_rules`,
+  `citation_linker`); only Singapore citations (`sg_neutral`, `sg_report`)
+  count, as in the benchmark.
+- One LLM call per (citing fragment, cited case), with the fragment, its
+  footnotes and `JUDGMENTS_PRINCIPLES_CONTEXT` fragments either side, capped
+  at `JUDGMENTS_PRINCIPLES_MAX_CITATIONS` per judgment (distinct cases are
+  kept before repeats). One more call per judgment for the facts extract,
+  fed from the Phase 3 summary's Facts section when there is one.
+- The prompt is this project's own: zero-shot, JSON out. It is **not**
+  SG-LegalCite's 15-shot prompt, and the output has not been validated.
+  Rows carry `source = 'zeeker-llm'` and `model`; do not mix them with
+  benchmark rows when evaluating a retriever.
+- `precedential_weight` on these rows is a hierarchy rule in
+  `principles.precedential_weight`. The benchmark's rule is not in its
+  published code, so the two sources may label the same pair differently.
+- A reply is one of three things. A principle becomes a row. An explicit
+  negative, `"key_principle": ""`, means the case is not relied on and
+  writes nothing. Anything else is unusable: no JSON, `{}`, a missing or
+  non-string `key_principle`, a principle under five words.
+- A judgment is marked done (`principles_extracted_at`) only when no reply
+  was unusable; the mark and the rows go in one transaction. With any
+  unusable reply the usable rows are still written but the mark stays
+  NULL, so **a judgment with rows and a NULL mark is a partial set**.
+- An unusable reply, or an LLM call that raises (nothing written), counts
+  as a failed attempt in `checkpoint_judgments_principles.json`. The
+  judgment is retried on later builds, then quarantined for
+  `JUDGMENTS_PRINCIPLES_RETRY_AFTER` after
+  `JUDGMENTS_PRINCIPLES_MAX_RETRIES` failures. Three failed judgments in a
+  row end the phase for that build.
+- Every attempt deletes the judgment's `zeeker-llm` rows and writes the
+  new set, so a retry corrects earlier rows. To redo a judgment, set its
+  `principles_extracted_at` to NULL.
+
+**Import path gotcha.** `citation_linker.py` imports `citation_rules` as
+`resources.citation_rules` when the project root is on `sys.path` (tests,
+scripts) and by bare name inside a build, where zeeker puts `resources/`
+itself on the path. Tests that patch `summarization` for Phase 4 must
+patch `judgments.summarization`, the module object `judgments` holds.
+
+### Going live: Phase 4 (outside this repo)
+1. **zeeker-sg/datasette `metadata.json`**: under
+   `plugins.strip-columns.tables."zeeker-judgements"` add
+   `"citation_principles": ["key_principle"]`. The plugin then strips the
+   column from JSON, refuses CSV for the table and blocks the
+   `citation_principles_fts*` tables.
+2. **zeeker-sg/mcp `src/mcp_zeeker/config.py`**: add `"key_principle"` to
+   `HEAVY_COLUMNS`, a `LIGHT_COLUMNS["zeeker-judgements.citation_principles"]`
+   list without it, and a `CONTENT_POLICIES[("zeeker-judgements",
+   "citation_principles")]` entry with `redistribution: "process-only"`
+   (Crown Copyright, as for `judgments`).
+3. Deploy both **before** the first build that writes `citation_principles`
+   reaches S3.
+4. Then the one-off import: `JUDGMENTS_LEGALCITE_IMPORT=1 uv run zeeker build
+   judgments --setup-fts`. Extraction (4b) is on by default (decided
+   2026-12-19 after the 10-judgment trial) and needs `LLM_BASE_URL`.
+
 ### Environment variables
 Phase 1 + 2 need **none** for correctness — both are public-HTML crawls
 reusing the same `httpx.Client`. Phase 3 needs `LLM_BASE_URL` to do
@@ -376,6 +557,17 @@ vars (handy for smoke tests — no code edits required):
 | `JUDGMENTS_SUMMARY_SEED` | `42` | Phase 3: fixed random seed. Re-run the same doc → identical output (for debugging). |
 | `JUDGMENTS_SUMMARY_REPEAT_PENALTY` | `1.2` | Phase 3: Ollama-specific repetition suppression (via `extra_body`). |
 | `JUDGMENTS_SUMMARY_TOP_K` | `20` | Phase 3: Ollama-specific token restriction (via `extra_body`). |
+| `JUDGMENTS_LEGALCITE_IMPORT` | `0` | Phase 4a: set to `1` for the one build that imports SG-LegalCite. |
+| `JUDGMENTS_LEGALCITE_CSV` | the dataset's CSV on Hugging Face | Phase 4a: local path or URL of `COMBINED_ALL_CASES_FINAL_V2.csv`. |
+| `JUDGMENTS_LEGALCITE_MAX_ROWS` | `0` | Phase 4a: stop after N records (`0` = all). For smoke tests. |
+| `JUDGMENTS_PRINCIPLES_ENABLED` | `1` | Phase 4b: set to `0` to skip extraction. Skips anyway when `LLM_BASE_URL` is unset. |
+| `JUDGMENTS_PRINCIPLES_MAX_PER_RUN` | `5` | Phase 4b: judgments per build. Each costs up to `MAX_CITATIONS` + 1 LLM calls. |
+| `JUDGMENTS_PRINCIPLES_SINCE` | `2026-01-01` | Phase 4b: earliest decision date in scope. Empty = also fill gaps inside 2000 to 2025. |
+| `JUDGMENTS_PRINCIPLES_COURTS` | every court eLitigation publishes (16 codes: Supreme Court, State Courts, Family Justice Courts, tribunals) | Phase 4b: citing courts in scope. |
+| `JUDGMENTS_PRINCIPLES_MAX_CITATIONS` | `40` | Phase 4b: cap on (citing fragment, cited case) pairs per judgment. |
+| `JUDGMENTS_PRINCIPLES_CONTEXT` | `2` | Phase 4b: fragments of context either side of the citing fragment. |
+| `JUDGMENTS_PRINCIPLES_MAX_RETRIES` | `3` | Phase 4b: failed builds before a judgment is quarantined. |
+| `JUDGMENTS_PRINCIPLES_RETRY_AFTER` | `604800` | Phase 4b: quarantine TTL in seconds (1 week). |
 
 ### Operational notes
 - **Phase 1 checkpointing:** state lives in
